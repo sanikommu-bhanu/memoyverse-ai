@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getInsights } from "@/lib/rag";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { resolveUid, isUidError } from "@/lib/authGuard";
 
 export async function GET(req: NextRequest) {
-  const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-  return NextResponse.json(await getInsights(uid));
+  const uidOrError = await resolveUid(req);
+  if (isUidError(uidOrError)) return uidOrError;
+  try {
+    return NextResponse.json(await getInsights(uidOrError));
+  } catch (e: any) {
+    return NextResponse.json({ error: e?.message || "Failed to load insights" }, { status: 500 });
+  }
 }

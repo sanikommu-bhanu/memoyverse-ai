@@ -108,9 +108,13 @@ export default function Resume() {
                 </button>
               </div>
             </div>
-            <div style={{background:"#F5F5F7",border:"1px solid #EAEAEA",borderRadius:20,padding:16,fontFamily:"monospace",fontSize:12,lineHeight:1.75,color:"#111",whiteSpace:"pre-wrap",maxHeight:480,overflowY:"auto",wordBreak:"break-word"}}>
-              {resume}
-            </div>
+            <textarea
+              value={resume}
+              onChange={e=>setResume(e.target.value)}
+              spellCheck={false}
+              style={{width:"100%",boxSizing:"border-box",background:"#F5F5F7",border:"1px solid #EAEAEA",borderRadius:20,padding:16,fontFamily:"monospace",fontSize:12,lineHeight:1.75,color:"#111",whiteSpace:"pre-wrap",height:480,overflowY:"auto",wordBreak:"break-word",resize:"vertical",outline:"none"}}
+            />
+            <p style={{fontSize:11,color:"#9A9A9E",margin:"8px 0 0"}}>Edits here are reflected in Copy and Download.</p>
           </div>
         )}
       </div>

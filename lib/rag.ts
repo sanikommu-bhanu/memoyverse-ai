@@ -1,21 +1,24 @@
 import { retrieveTop } from "./vector";
-import { generate, hasKey } from "./cohere";
+import { generate, generateStream, hasKey } from "./cohere";
 import { getDocs, getProfile, getChat } from "./hybridStore";
 
-export async function ragChat(question: string, userId = "local") {
-  const hits = await retrieveTop(question, 15, userId);
-  const sources = hits.map(h => ({ id:h.doc.id, title:h.doc.title, score:Math.round(h.score*100) }));
+type Hits = Awaited<ReturnType<typeof retrieveTop>>;
+
+/** Retrieval + prompt assembly shared by the streaming and non-streaming chat paths. */
+async function buildRagContext(question: string, userId: string) {
+  const hits = await retrieveTop(question, 8, userId);
+  const sources = hits.map(h => ({ id: h.doc.id, title: h.doc.title, score: Math.round(h.score * 100) }));
+  // matchedText is the actual retrieved chunk — grounding the LLM in real
+  // document content, not just its own earlier AI-generated summary.
   const context = hits.map(h =>
-    `[${h.doc.cat}] "${h.doc.title}" (${h.doc.year})\nSummary: ${h.doc.summary}\nSkills: ${(h.doc.entities?.skills || []).join(", ")||"n/a"}`
+    `[${h.doc.cat}] "${h.doc.title}" (${h.doc.year})\nSummary: ${h.doc.summary}\nSkills: ${(h.doc.entities?.skills || []).join(", ")||"n/a"}${h.matchedText ? `\nRelevant excerpt: ${h.matchedText.slice(0,600)}` : ""}`
   ).join("\n\n---\n\n");
 
-  if (hasKey()) {
-    const history = await getChat(userId);
-    const recentHistory = history.slice(-6).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n');
-    
-    try {
-      const answer = await generate(`You are MemoryVerse AI — a personal career assistant.
-Act as a warm, helpful conversational assistant. 
+  const history = await getChat(userId);
+  const recentHistory = history.slice(-6).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n');
+
+  const prompt = `You are MemoryVerse AI — a personal career assistant.
+Act as a warm, helpful conversational assistant.
 If the user's input is a greeting, follow-up, or casual conversation (e.g. "hello", "thanks"), respond naturally.
 For questions about their career, experience, or skills, rely ONLY on the Retrieved Documents below. Be specific and cite document titles. If the context lacks the answer, say so honestly.
 
@@ -27,21 +30,71 @@ ${context || "No relevant documents found."}
 
 User's Latest Input: ${question}
 
-Response (keep it concise, 2-4 sentences):`, 800);
+Response (keep it concise, 2-4 sentences):`;
+
+  return { hits, sources, prompt };
+}
+
+function offlineAnswer(hits: Hits, docCount: number, question: string): string {
+  if (!docCount) return "Upload your first document and I will answer from your real career data using AI-powered semantic search.";
+  if (!hits.length) return `No strong matches for "${question}". Try different keywords or upload more documents.`;
+  return `Found ${hits.length} relevant item(s): ${hits.slice(0,3).map(h=>h.doc.title).join(", ")}. ${hits[0].doc.summary}`;
+}
+
+function apiErrorFallback(apiError: string, hits: Hits): string {
+  const fallbackDocs = hits.length
+    ? `\n\nHowever, based on local search, I found ${hits.length} relevant item(s): ${hits.slice(0,3).map(h=>h.doc.title).join(", ")}. ${hits[0].doc.summary}`
+    : `\n\nI also couldn't find any strong local matches for this question.`;
+  return `[AI API Error: ${apiError}]${fallbackDocs}`;
+}
+
+export async function ragChat(question: string, userId = "local") {
+  const { hits, sources, prompt } = await buildRagContext(question, userId);
+
+  if (hasKey()) {
+    try {
+      const answer = await generate(prompt, 800);
       return { answer, sources };
     } catch (e: any) {
-      // Fallback: Show the descriptive error but also include the local search results
-      const apiError = e?.message || "Service unavailable";
-      const fallbackDocs = hits.length 
-        ? `\n\nHowever, based on local search, I found ${hits.length} relevant item(s): ${hits.slice(0,3).map(h=>h.doc.title).join(", ")}. ${hits[0].doc.summary}` 
-        : `\n\nI also couldn't find any strong local matches for "${question}".`;
-      return { answer: `[AI API Error: ${apiError}]${fallbackDocs}`, sources };
+      return { answer: apiErrorFallback(e?.message || "Service unavailable", hits), sources };
     }
   }
   const docs = await getDocs(userId);
-  if (!docs.length) return { answer:"Upload your first document and I will answer from your real career data using AI-powered semantic search.", sources:[] };
-  if (!hits.length) return { answer:`No strong matches for "${question}". Try different keywords or upload more documents.`, sources:[] };
-  return { answer:`Found ${hits.length} relevant item(s): ${hits.slice(0,3).map(h=>h.doc.title).join(", ")}. ${hits[0].doc.summary}`, sources };
+  return { answer: offlineAnswer(hits, docs.length, question), sources };
+}
+
+export type RagStreamEvent =
+  | { type: "sources"; sources: { id: string; title: string; score: number }[] }
+  | { type: "delta"; text: string }
+  | { type: "done"; answer: string };
+
+/** Streaming counterpart to ragChat — yields sources first, then text deltas
+ *  as Cohere streams them, then a final "done" event with the full answer
+ *  (so the caller can persist one complete chat message). */
+export async function* ragChatStream(question: string, userId = "local"): AsyncGenerator<RagStreamEvent> {
+  const { hits, sources, prompt } = await buildRagContext(question, userId);
+  yield { type: "sources", sources };
+
+  if (!hasKey()) {
+    const docs = await getDocs(userId);
+    const answer = offlineAnswer(hits, docs.length, question);
+    yield { type: "delta", text: answer };
+    yield { type: "done", answer };
+    return;
+  }
+
+  let full = "";
+  try {
+    for await (const delta of generateStream(prompt, 800)) {
+      full += delta;
+      yield { type: "delta", text: delta };
+    }
+    yield { type: "done", answer: full };
+  } catch (e: any) {
+    const answer = apiErrorFallback(e?.message || "Service unavailable", hits);
+    yield { type: "delta", text: answer };
+    yield { type: "done", answer };
+  }
 }
 
 export async function buildResume(template: string, userId = "local") {
@@ -281,6 +334,19 @@ Requirements:
 export async function getInsights(userId = "local") {
   const docs = await getDocs(userId);
   const allSkills = [...new Set(docs.flatMap(d=>d.entities?.skills || []))];
+
+  // Real skill ranking: how many uploaded documents actually reference each
+  // skill, not just first-seen order. Percentages below are this count
+  // normalized against the most-referenced skill, not a decorative index.
+  const skillCounts: Record<string, number> = {};
+  docs.forEach(d => (d.entities?.skills || []).forEach(s => { skillCounts[s] = (skillCounts[s] || 0) + 1; }));
+  const rankedSkills = Object.entries(skillCounts).sort((a, b) => b[1] - a[1]);
+  const maxSkillCount = rankedSkills[0]?.[1] || 1;
+  const topSkillScores = rankedSkills.slice(0, 10).map(([skill, count]) => ({
+    skill, count, pct: Math.round((count / maxSkillCount) * 100),
+  }));
+  const topSkills = rankedSkills.slice(0, 10).map(([skill]) => skill);
+
   const c=docs.filter(d=>d.cat==="Certifications").length;
   const proj=docs.filter(d=>d.cat==="Projects").length;
   const int=docs.filter(d=>d.cat==="Internships").length;
@@ -294,5 +360,5 @@ export async function getInsights(userId = "local") {
   if(!allSkills.some(s=>/git/i.test(s))) missing.push("Version Control - Git/GitHub");
   if(!res) missing.push("Research Paper or Publication");
   if(proj<2) missing.push("2+ Verified Projects");
-  return { readiness, topSkills:allSkills.slice(0,10), missingSkills:missing, resumeScore:Math.min(100,40+proj*8+c*6+int*10+ach*4), portfolioScore:Math.min(100,30+proj*15+c*5+int*8), totalDocs:docs.length, breakdown:{certs:c,projects:proj,internships:int,research:res,achievements:ach} };
+  return { readiness, topSkills, topSkillScores, missingSkills:missing, resumeScore:Math.min(100,40+proj*8+c*6+int*10+ach*4), portfolioScore:Math.min(100,30+proj*15+c*5+int*8), totalDocs:docs.length, breakdown:{certs:c,projects:proj,internships:int,research:res,achievements:ach} };
 }

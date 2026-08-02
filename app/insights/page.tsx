@@ -46,7 +46,7 @@ export default function Insights() {
     </div>
   );
 
-  const skillBars = ins.topSkills.slice(0,6).map((s:string,i:number)=>({label:s,pct:Math.max(40,95-i*9)}));
+  const skillBars = (ins.topSkillScores || []).slice(0,6).map((s:any)=>({label:s.skill,pct:s.pct}));
 
   return (
     <div style={{minHeight:"100dvh",background:"#fff",paddingTop:56}}>

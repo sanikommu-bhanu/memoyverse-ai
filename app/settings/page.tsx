@@ -40,7 +40,7 @@ function SettingsContent() {
     try {
       const r = await fetch(`/api/connect/${ep}`, { method:"POST", headers: await getAuthHeader() });
       const d = await r.json();
-      if (d.ok) { setMsg(`✅ Imported ${d.count||"your"} ${label} data!`); addNotification(`${label} Imported`, `${d.count||"Your"} ${label} items have been added to MemoryVerse.`); }
+      if (d.ok) { setMsg(`✅ Imported ${d.count||"your"} ${label} data!`); }
       else if (d.error?.includes("not connected")) router.push("/settings#accounts");
       else setMsg(`❌ ${d.error}`);
     } catch { setMsg(`❌ Import failed. Is the account connected?`); }
@@ -75,7 +75,6 @@ function SettingsContent() {
       const data = await res.json();
       if (data.ok) {
         setMsg(`✅ ${data.message}`);
-        addNotification("Re-embedding Complete", data.message);
       } else {
         setMsg(`❌ Error: ${data.error}`);
       }

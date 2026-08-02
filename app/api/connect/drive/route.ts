@@ -4,11 +4,14 @@ import { driveFetch } from "@/lib/oauth";
 import { analyzeDoc } from "@/lib/analyze";
 import { MemDoc } from "@/lib/types";
 import { addDoc } from "@/lib/hybridStore";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { resolveUidLimited, isUidError } from "@/lib/authGuard";
+import { notifyUser } from "@/lib/notify";
+import { toClientDoc } from "@/lib/sanitize";
 
 export async function POST(req: NextRequest) {
-  const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-  if (uid === "local") console.warn("No valid Firebase auth token — writing to shared local store.");
+  const uidOrError = await resolveUidLimited(req, "connect_drive", 10, 10 * 60_000);
+  if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
   const token = db.getTokens().google;
   if (!token) return NextResponse.json({ error: "Google Drive not connected" }, { status: 401 });
   try {
@@ -32,12 +35,16 @@ Modified: ${f.modifiedTime?.slice(0, 10)}`;
         year: f.createdTime?.slice(0, 4) || String(new Date().getFullYear()),
         confidence: 80, embedding: analysis.embedding,
         embeddingSource: analysis.embeddingSource, embeddingDim: analysis.embeddingDim,
+        chunks: analysis.chunks,
         uploadedAt: new Date().toISOString(), source: "drive",
       };
       await addDoc(doc, uid);
       imported.push(doc);
     }
-    return NextResponse.json({ ok: true, count: imported.length, docs: imported });
+    if (imported.length > 0) {
+      await notifyUser(uid, "Google Drive Imported", `${imported.length} files were imported from Drive.`, "upload").catch(() => {});
+    }
+    return NextResponse.json({ ok: true, count: imported.length, docs: imported.map(toClientDoc) });
   } catch (e: any) {
     return NextResponse.json({ error: e?.message }, { status: 500 });
   }

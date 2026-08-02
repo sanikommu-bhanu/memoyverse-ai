@@ -64,14 +64,20 @@ export default function Auth() {
         setErr(e.message?.replace("Firebase: ","").replace(/\(auth\/[^)]+\)/,"").trim() || "Authentication failed");
       }
     } else {
-      // Local fallback (no Firebase)
-      if (mode === "up" && name) {
-        await fetch("/api/profile", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name, email, title:"AI Enthusiast & Developer", location:"", bio:"" }) });
-        saveLocal(name, email);
-      } else {
-        saveLocal(email.split("@")[0], email);
+      // Local fallback (no Firebase) — verified server-side against the
+      // single hashed credential for this device (see /api/auth/local).
+      try {
+        const r = await fetch("/api/auth/local", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ mode, email, password: pw, name }) });
+        const d = await r.json();
+        if (!r.ok) { setErr(d.error || "Authentication failed"); setLoading(false); return; }
+        if (mode === "up") {
+          await fetch("/api/profile", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name, email, title:"AI Enthusiast & Developer", location:"", bio:"" }) });
+        }
+        saveLocal(d.name, d.email);
+        router.replace("/home");
+      } catch {
+        setErr("Authentication failed. Please try again.");
       }
-      router.replace("/home");
     }
     setLoading(false);
   };

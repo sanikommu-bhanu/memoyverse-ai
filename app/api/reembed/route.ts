@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDocs, addDoc } from "@/lib/hybridStore";
-import { embed, hasKey } from "@/lib/cohere";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { hasKey } from "@/lib/cohere";
+import { embedDocument } from "@/lib/embedDoc";
+import { resolveUidLimited, isUidError } from "@/lib/authGuard";
+import { notifyUser } from "@/lib/notify";
 
 export async function POST(req: NextRequest) {
   try {
-    const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
+    const uidOrError = await resolveUidLimited(req, "reembed", 5, 30 * 60_000);
+    if (isUidError(uidOrError)) return uidOrError;
+    const uid = uidOrError;
     if (!hasKey()) {
       return NextResponse.json({ error: "No Cohere API key configured. Cannot re-embed." }, { status: 400 });
     }
@@ -20,13 +24,14 @@ export async function POST(req: NextRequest) {
     let successCount = 0;
     for (const doc of localDocs) {
       try {
-        const result = await embed(doc.rawText, false); // isQuery = false for docs
-        if (result.source === "cohere") {
+        const result = await embedDocument(doc.rawText);
+        if (result.embeddingSource === "cohere") {
           const updatedDoc = {
             ...doc,
-            embedding: result.values,
-            embeddingSource: result.source,
-            embeddingDim: result.dim,
+            embedding: result.embedding,
+            embeddingSource: result.embeddingSource,
+            embeddingDim: result.embeddingDim,
+            chunks: result.chunks,
           };
           await addDoc(updatedDoc, uid);
           successCount++;
@@ -36,10 +41,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({
-      ok: true,
-      message: `Re-embedded ${successCount} out of ${localDocs.length} local documents.`
-    });
+    const message = `Re-embedded ${successCount} out of ${localDocs.length} local documents.`;
+    await notifyUser(uid, "Re-embedding Complete", message, "ai").catch(() => {});
+    return NextResponse.json({ ok: true, message });
   } catch (e: any) {
     return NextResponse.json({ error: e?.message || "Re-embedding failed" }, { status: 500 });
   }

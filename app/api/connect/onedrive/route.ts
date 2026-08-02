@@ -4,11 +4,13 @@ import { msFetch } from "@/lib/oauth";
 import { analyzeDoc } from "@/lib/analyze";
 import { MemDoc } from "@/lib/types";
 import { addDoc } from "@/lib/hybridStore";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { resolveUidLimited, isUidError } from "@/lib/authGuard";
+import { notifyUser } from "@/lib/notify";
 
 export async function POST(req: NextRequest) {
-  const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-  if (uid === "local") console.warn("No valid Firebase auth token — writing to shared local store.");
+  const uidOrError = await resolveUidLimited(req, "connect_onedrive", 10, 10 * 60_000);
+  if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
   const token = db.getTokens().microsoft;
   if (!token) return NextResponse.json({ error: "OneDrive not connected" }, { status: 401 });
   try {
@@ -25,9 +27,13 @@ export async function POST(req: NextRequest) {
         year: f.createdDateTime?.slice(0,4) || String(new Date().getFullYear()),
         confidence: 78, embedding: analysis.embedding,
         embeddingSource: analysis.embeddingSource, embeddingDim: analysis.embeddingDim,
+        chunks: analysis.chunks,
         uploadedAt: new Date().toISOString(), source: "onedrive",
       };
       await addDoc(doc, uid); imported.push(doc);
+    }
+    if (imported.length > 0) {
+      await notifyUser(uid, "OneDrive Imported", `${imported.length} files were imported from OneDrive.`, "upload").catch(() => {});
     }
     return NextResponse.json({ ok: true, count: imported.length });
   } catch (e: any) {

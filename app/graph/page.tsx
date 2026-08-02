@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { getAuthHeader } from "@/lib/firebase";
 
 const PALETTE = ["#111","#2563EB","#7C3AED","#059669","#EA580C","#DB2777","#0891B2","#4F46E5"];
+const ORG_COLOR = "#059669";
 
 export default function Graph() {
   const router = useRouter();
@@ -27,29 +28,62 @@ export default function Graph() {
 
   const buildGraph = (docs: any[], w: number) => {
     const cx = w/2, cy = H/2 - 20;
+
+    // Real relationships extracted from each document's AI-analyzed entities —
+    // not just a star linking every document through "You".
     const skillCount: Record<string,number> = {};
     docs.forEach(d => d.entities?.skills?.forEach((s:string) => { skillCount[s]=(skillCount[s]||0)+1; }));
     const topSkills = Object.entries(skillCount).sort((a,b)=>b[1]-a[1]).slice(0,7).map(([s])=>s);
 
+    const orgCount: Record<string,number> = {};
+    docs.forEach(d => d.entities?.orgs?.forEach((o:string) => { orgCount[o]=(orgCount[o]||0)+1; }));
+    const topOrgs = Object.entries(orgCount).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([o])=>o);
+
+    // Skills that co-occur on the same document are genuinely related — draw
+    // a direct edge between them instead of only linking through "You".
+    const coOccur: Record<string, number> = {};
+    docs.forEach(d => {
+      const skills = (d.entities?.skills || []).filter((s:string) => topSkills.includes(s));
+      for (let i = 0; i < skills.length; i++) {
+        for (let j = i + 1; j < skills.length; j++) {
+          const key = [skills[i], skills[j]].sort().join("|");
+          coOccur[key] = (coOccur[key] || 0) + 1;
+        }
+      }
+    });
+    const topCoOccur = Object.entries(coOccur).filter(([,c]) => c >= 2).sort((a,b) => b[1]-a[1]).slice(0,6);
+
     const ns: any[] = [{ id:"you", label:"You", type:"center", x:cx, y:cy, color:"#111", r:38 }];
     const es: any[] = [];
 
-    topSkills.forEach((skill, i) => {
-      const angle = (i/topSkills.length)*Math.PI*2 - Math.PI/2;
+    const inner = [...topSkills.map(s=>({label:s,type:"skill" as const})), ...topOrgs.map(o=>({label:o,type:"org" as const}))];
+    inner.forEach((item, i) => {
+      const angle = (i/inner.length)*Math.PI*2 - Math.PI/2;
       const rr = Math.min(cx,cy)*0.58;
-      const id = `skill_${i}`;
-      ns.push({ id, label:skill, type:"skill", x:cx+rr*Math.cos(angle), y:cy+rr*Math.sin(angle), color:PALETTE[(i+1)%PALETTE.length], r:30 });
+      const id = item.type === "skill" ? `skill_${topSkills.indexOf(item.label)}` : `org_${topOrgs.indexOf(item.label)}`;
+      const color = item.type === "org" ? ORG_COLOR : PALETTE[(i+1)%PALETTE.length];
+      ns.push({ id, label:item.label, type:item.type, x:cx+rr*Math.cos(angle), y:cy+rr*Math.sin(angle), color, r:item.type==="org"?26:30 });
       es.push({ from:"you", to:id });
     });
 
-    docs.slice(0,5).forEach((doc, i) => {
-      const angle = (i/Math.max(5,docs.length))*Math.PI*2 - Math.PI/3;
+    topCoOccur.forEach(([key]) => {
+      const [a,b] = key.split("|");
+      const na = ns.find(n=>n.type==="skill" && n.label===a);
+      const nb = ns.find(n=>n.type==="skill" && n.label===b);
+      if (na && nb) es.push({ from:na.id, to:nb.id, related:true });
+    });
+
+    docs.slice(0,6).forEach((doc, i) => {
+      const angle = (i/Math.max(6,docs.length))*Math.PI*2 - Math.PI/3;
       const rr = Math.min(cx,cy)*0.9;
       const nid = `doc_${i}`;
       ns.push({ id:nid, label:doc.title.slice(0,16), type:"doc", x:cx+rr*Math.cos(angle), y:cy+rr*Math.sin(angle), color:"#374151", r:22, docId:doc.id });
-      const skill = doc.entities?.skills?.[0];
-      const skillNode = skill ? ns.find(n=>n.label===skill) : null;
-      es.push({ from: skillNode ? skillNode.id : "you", to:nid });
+      const matchSkill = (doc.entities?.skills || []).find((s:string) => topSkills.includes(s));
+      const matchOrg = (doc.entities?.orgs || []).find((o:string) => topOrgs.includes(o));
+      const target = matchSkill ? ns.find(n=>n.type==="skill" && n.label===matchSkill)
+        : matchOrg ? ns.find(n=>n.type==="org" && n.label===matchOrg)
+        : null;
+      es.push({ from: target ? target.id : "you", to:nid });
     });
 
     setNodes(ns); setEdges(es);
@@ -75,7 +109,9 @@ export default function Graph() {
             {edges.map((e,i)=>{
               const f=nodes.find(n=>n.id===e.from), t=nodes.find(n=>n.id===e.to);
               if(!f||!t) return null;
-              return <line key={i} x1={f.x} y1={f.y} x2={t.x} y2={t.y} stroke="#EAEAEA" strokeWidth={1.5}/>;
+              return <line key={i} x1={f.x} y1={f.y} x2={t.x} y2={t.y}
+                stroke={e.related?"#A78BFA":"#EAEAEA"} strokeWidth={1.5}
+                strokeDasharray={e.related?"3,3":undefined}/>;
             })}
             {nodes.map(n=>{
               const isCenter=n.id==="you", isHov=hovered===n.id;
@@ -113,7 +149,7 @@ export default function Graph() {
 
       {/* Legend */}
       <div style={{display:"flex",gap:16,padding:"16px 20px",flexWrap:"wrap"}}>
-        {[{c:"#111",l:"You"},{c:"#2563EB",l:"Skills"},{c:"#374151",l:"Documents"}].map(x=>(
+        {[{c:"#111",l:"You"},{c:"#2563EB",l:"Skills"},{c:ORG_COLOR,l:"Organizations"},{c:"#374151",l:"Documents"}].map(x=>(
           <div key={x.l} style={{display:"flex",alignItems:"center",gap:6}}>
             <div style={{width:10,height:10,borderRadius:"50%",background:x.c}}/>
             <span style={{fontSize:11,color:"#9A9A9E"}}>{x.l}</span>

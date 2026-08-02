@@ -91,9 +91,13 @@ class ThrottleQueue {
   }
 }
 
-// 12000ms = 5 per minute max. 3000ms = 20 per minute max.
-const embedQueue = new ThrottleQueue(12000);
-const chatQueue = new ThrottleQueue(3000);
+// Defaults match Cohere TRIAL key limits (Embed = 5 calls/min, Chat = 20 calls/min).
+// A production/paid key has much higher limits — override via env vars so this
+// queue doesn't artificially throttle a paid deployment down to trial speed.
+const EMBED_INTERVAL_MS = Number(process.env.COHERE_EMBED_INTERVAL_MS) || 12000;
+const CHAT_INTERVAL_MS = Number(process.env.COHERE_CHAT_INTERVAL_MS) || 3000;
+const embedQueue = new ThrottleQueue(EMBED_INTERVAL_MS);
+const chatQueue = new ThrottleQueue(CHAT_INTERVAL_MS);
 
 // ─── 3. Retry Logic & Error Handling ────────────────────────────────────────
 const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -210,8 +214,14 @@ export async function embed(text: string, isQuery = false): Promise<{values: num
   }
 }
 
-/** Generate text using Cohere command-r. Falls back to Ollama if key is absent. */
-export async function generate(prompt: string, maxTokens = 800): Promise<string> {
+/**
+ * Generate text using Cohere command-r. Falls back to Ollama if key is absent.
+ * `json` forces Cohere's structured JSON output mode — only pass it for
+ * callers that actually parse the result as JSON (see analyze.ts). Forcing
+ * json_object mode on prose/markdown prompts (chat answers, resumes) makes
+ * Cohere wrap or mangle the output instead of returning readable text.
+ */
+export async function generate(prompt: string, maxTokens = 800, opts: { json?: boolean } = {}): Promise<string> {
   if (!hasKey()) {
     try {
       if (await isOllamaAvailable()) {
@@ -223,10 +233,10 @@ export async function generate(prompt: string, maxTokens = 800): Promise<string>
     }
     throw new Error("API key not valid. Please pass a valid API key.");
   }
-  
+
   return await withRetry(async () => {
     await chatQueue.enqueue(); // Respect 20/min limit
-    
+
     const res = await withTimeout(fetch("https://api.cohere.com/v2/chat", {
       method: "POST",
       headers: {
@@ -239,23 +249,95 @@ export async function generate(prompt: string, maxTokens = 800): Promise<string>
         messages: [{ role: "user", content: prompt }],
         max_tokens: maxTokens,
         temperature: 0.1,
-        response_format: { type: "json_object" }
+        ...(opts.json ? { response_format: { type: "json_object" } } : {}),
       })
     }), 20000); // 20 seconds timeout for generation
-    
+
     const data = await res.json();
     if (!res.ok) {
       const e = new Error(data.message || "Failed to generate text with Cohere");
       (e as any).status = res.status;
       throw e;
     }
-    
+
     const text = data.message?.content?.[0]?.text;
     if (!text) throw new Error("Empty response from AI");
-    
+
     console.log("[Generate] Served by Cohere");
     return text.trim();
   });
+}
+
+/**
+ * Streaming variant of generate() — yields text deltas as they arrive from
+ * Cohere's v2 chat streaming endpoint (newline-delimited JSON events, not
+ * classic `data:` SSE). Falls back to a single-chunk yield from Ollama or
+ * the non-streaming call when Cohere isn't configured/available.
+ */
+export async function* generateStream(prompt: string, maxTokens = 800): AsyncGenerator<string> {
+  if (!hasKey()) {
+    if (await isOllamaAvailable().catch(() => false)) {
+      yield await ollamaGenerate(prompt, maxTokens);
+      return;
+    }
+    throw new Error("API key not valid. Please pass a valid API key.");
+  }
+
+  await chatQueue.enqueue(); // Respect 20/min limit
+
+  const res = await withTimeout(fetch("https://api.cohere.com/v2/chat", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${KEY}`,
+      "Content-Type": "application/json",
+      "Accept": "application/json",
+    },
+    body: JSON.stringify({
+      model: "command-r-08-2024",
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: maxTokens,
+      temperature: 0.1,
+      stream: true,
+    }),
+  }), 30000);
+
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.message || `Failed to stream from Cohere (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let gotAny = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx: number;
+      while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newlineIdx).trim();
+        buffer = buffer.slice(newlineIdx + 1);
+        if (!line) continue;
+        try {
+          const evt = JSON.parse(line);
+          const delta = evt?.delta?.message?.content?.text;
+          if (evt?.type === "content-delta" && typeof delta === "string") {
+            gotAny = true;
+            yield delta;
+          }
+        } catch {
+          // Not a JSON event line (e.g. keep-alive) — ignore.
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!gotAny) throw new Error("Empty streamed response from AI");
 }
 
 export function parseJSON<T>(t: string, fb: T): T {

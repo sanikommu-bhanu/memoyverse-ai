@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifyToken, sendNotification } from "@/lib/firebaseAdmin";
+import { sendNotification } from "@/lib/firebaseAdmin";
+import { resolveUid, isUidError } from "@/lib/authGuard";
 import { getProfile, setProfile } from "@/lib/hybridStore";
 
 export async function POST(req: NextRequest) {
-  const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-  const { fcmToken, title, body } = await req.json();
+  const uidOrError = await resolveUid(req);
+  if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
+  const parsed = await req.json().catch(() => null);
+  const fcmToken = typeof parsed?.fcmToken === "string" ? parsed.fcmToken.slice(0, 4096) : undefined;
+  const title = typeof parsed?.title === "string" ? parsed.title.slice(0, 200) : undefined;
+  const body = typeof parsed?.body === "string" ? parsed.body.slice(0, 1000) : undefined;
 
   // Save FCM token for this user
   if (fcmToken) {

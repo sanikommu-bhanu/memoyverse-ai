@@ -63,10 +63,12 @@ export default function Chat() {
     }
 
     setLoading(true);
+    const tempId = `a${Date.now()}`;
+    let streamedAny = false;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000); // 15s timeout
-      
+      const timeoutId = setTimeout(() => controller.abort(), 35000); // covers the 30s server-side stream timeout
+
       const headers: any = { "Content-Type": "application/json", ...(await getAuthHeader()) };
       const res = await fetch("/api/chat", {
         method: "POST",
@@ -74,17 +76,55 @@ export default function Chat() {
         body: JSON.stringify({question:q}),
         signal: controller.signal
       });
-      clearTimeout(timeoutId);
 
-      const d = await res.json();
-      if (!res.ok) {
+      if (!res.ok || !res.body) {
+        const d = await res.json().catch(() => ({} as any));
         throw new Error(d.error || "Something went wrong.");
       }
-      if (d.msg) setMsgs(m=>[...m, d.msg]);
-    } catch (e: any) { 
+
+      // Server-Sent Events: sources → token deltas → a final "done" event
+      // carrying the persisted assistant message.
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const raw = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          const line = raw.replace(/^data:\s*/, "").trim();
+          if (!line) continue;
+          let evt: any;
+          try { evt = JSON.parse(line); } catch { continue; }
+
+          if (evt.type === "delta") {
+            if (!streamedAny) {
+              streamedAny = true;
+              clearTimeout(timeoutId);
+              setLoading(false); // the assistant bubble now exists and is growing — no need for the "searching" dots
+              setMsgs(m => [...m, { id: tempId, role: "assistant", content: evt.text, at: new Date().toISOString() }]);
+            } else {
+              setMsgs(m => m.map(msg => msg.id === tempId ? { ...msg, content: msg.content + evt.text } : msg));
+            }
+          } else if (evt.type === "done" && evt.msg) {
+            setMsgs(m => m.map(msg => msg.id === tempId ? evt.msg : msg));
+          } else if (evt.type === "error") {
+            throw new Error(evt.error || "Something went wrong.");
+          }
+        }
+      }
+      clearTimeout(timeoutId);
+    } catch (e: any) {
       let errMsg = e?.message || "Something went wrong. Please try again.";
       if (e.name === "AbortError") errMsg = "Request timed out. Please try again.";
-      setMsgs(m=>[...m,{id:`e${Date.now()}`,role:"assistant",content:errMsg,at:new Date().toISOString()}]); 
+      if (streamedAny) {
+        setMsgs(m => m.map(msg => msg.id === tempId ? { ...msg, content: `${msg.content}\n\n[${errMsg}]` } : msg));
+      } else {
+        setMsgs(m=>[...m,{id:`e${Date.now()}`,role:"assistant",content:errMsg,at:new Date().toISOString()}]);
+      }
     }
     finally { setLoading(false); }
   };

@@ -1,10 +1,11 @@
-import { DocCat, Entities } from "./types";
-import { generate, embed, hasKey, parseJSON } from "./cohere";
+import { DocCat, Entities, DocChunk } from "./types";
+import { generate, hasKey, parseJSON } from "./cohere";
+import { embedDocument } from "./embedDoc";
 
 export interface Analysis {
   title: string; cat: DocCat; summary: string;
   entities: Entities; year: string; confidence: number; embedding: number[];
-  embeddingSource?: "cohere" | "local"; embeddingDim?: number;
+  embeddingSource?: "cohere" | "local"; embeddingDim?: number; chunks: DocChunk[];
 }
 
 const SKILLS = ["Python","JavaScript","TypeScript","React","React Native","Node.js","Java","C++","C#","Go","Rust","TensorFlow","PyTorch","Keras","Scikit-learn","Machine Learning","Deep Learning","Computer Vision","NLP","LLM","SQL","PostgreSQL","MongoDB","Redis","Firebase","AWS","Azure","GCP","Docker","Kubernetes","Git","GitHub","Figma","Photoshop","Illustrator","Data Structures","Algorithms","OpenCV","Flask","Django","FastAPI","Express","Next.js","Vue.js","Angular","HTML","CSS","Tailwind","REST API","GraphQL","Linux","Cloud Computing","Pandas","NumPy","Matplotlib","Jupyter","Spark","Hadoop","Blockchain","Swift","Kotlin","Flutter","Unity","R","MATLAB","Excel","Power BI","Tableau","Selenium","Pytest","Jest","CI/CD","Terraform","Ansible"];
@@ -32,8 +33,11 @@ function localCat(text: string, name: string): DocCat {
 export async function analyzeDoc(rawText: string, fileName: string): Promise<Analysis> {
   const trimmed = rawText.slice(0, 7000);
 
-  const [embedding, aiResult] = await Promise.all([
-    embed(trimmed, false), // isQuery = false for documents
+  // Embedding runs over the FULL document (chunked, not just the first 7000
+  // chars) so long documents are retrievable past their first page. The AI
+  // title/summary/category extraction only needs the first ~7000 chars.
+  const [embedResult, aiResult] = await Promise.all([
+    embedDocument(rawText),
     hasKey() ? cohereAnalyze(trimmed, fileName) : Promise.resolve(null),
   ]);
 
@@ -45,9 +49,10 @@ export async function analyzeDoc(rawText: string, fileName: string): Promise<Ana
       summary: aiResult.summary || "No summary provided.",
       year: aiResult.year || String(new Date().getFullYear()),
       confidence: aiResult.confidence || 65,
-      embedding: embedding.values,
-      embeddingSource: embedding.source,
-      embeddingDim: embedding.dim
+      embedding: embedResult.embedding,
+      embeddingSource: embedResult.embeddingSource,
+      embeddingDim: embedResult.embeddingDim,
+      chunks: embedResult.chunks,
     };
   }
 
@@ -58,12 +63,13 @@ export async function analyzeDoc(rawText: string, fileName: string): Promise<Ana
   return {
     title, cat,
     summary: `A ${cat.toLowerCase()} document. ${entities.skills.slice(0,3).join(", ") || ""}. Add a Cohere API key for AI summaries.`,
-    entities, year, confidence: 65, embedding: embedding.values,
-    embeddingSource: embedding.source, embeddingDim: embedding.dim
+    entities, year, confidence: 65, embedding: embedResult.embedding,
+    embeddingSource: embedResult.embeddingSource, embeddingDim: embedResult.embeddingDim,
+    chunks: embedResult.chunks,
   };
 }
 
-async function cohereAnalyze(text: string, fileName: string): Promise<Omit<Analysis,"embedding"> | null> {
+async function cohereAnalyze(text: string, fileName: string): Promise<Omit<Analysis,"embedding"|"chunks"> | null> {
   try {
     const raw = await generate(`You are a document intelligence engine for a personal AI knowledge system.
 Extract information from this document and return ONLY valid JSON (no markdown fences):
@@ -83,7 +89,7 @@ Extract information from this document and return ONLY valid JSON (no markdown f
 
 File name: ${fileName}
 Document text:
-"""${text}"""`, 900);
+"""${text}"""`, 900, { json: true });
     const p = parseJSON<any>(raw, null);
     if (p) {
       if (!p.entities) p.entities = {};

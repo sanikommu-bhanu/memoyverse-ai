@@ -2,11 +2,11 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { cookies } from "next/headers";
-import { Store, MemDoc, ChatMsg, Profile, OAuthTokens } from "./types";
+import { Store, MemDoc, ChatMsg, Profile, OAuthTokens, AppNotification, LocalAuth } from "./types";
 
 const DIR = path.join(os.tmpdir(), "memoryverse_data");
 const FILE = path.join(DIR, "store.json");
-const empty = (): Store => ({ docs: [], chat: [], profile: null, tokens: {} });
+const empty = (): Store => ({ docs: [], chat: [], profile: null, tokens: {}, notifications: [], localAuth: null });
 
 function ensure() {
   if (!fs.existsSync(DIR)) fs.mkdirSync(DIR, { recursive: true });
@@ -15,7 +15,10 @@ function ensure() {
 
 function read(): Store {
   ensure();
-  try { return JSON.parse(fs.readFileSync(FILE, "utf-8")); }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(FILE, "utf-8"));
+    return { ...empty(), ...parsed };
+  }
   catch { return empty(); }
 }
 
@@ -38,6 +41,15 @@ export const db = {
   getChat: (): ChatMsg[] => read().chat,
   addChat(m: ChatMsg) { const s = read(); s.chat.push(m); write(s); },
   clearChat() { const s = read(); s.chat = []; write(s); },
+  getNotifications: (): AppNotification[] => read().notifications,
+  addNotification(n: AppNotification) {
+    const s = read();
+    s.notifications = [n, ...(s.notifications || [])].slice(0, 100);
+    write(s);
+  },
+  clearNotifications() { const s = read(); s.notifications = []; write(s); },
+  getLocalAuth: (): LocalAuth | null => read().localAuth,
+  setLocalAuth(a: LocalAuth) { const s = read(); s.localAuth = a; write(s); },
   getProfile: (): Profile | null => read().profile,
   setProfile(p: Profile) { const s = read(); s.profile = p; write(s); },
   getTokens: (): OAuthTokens => {

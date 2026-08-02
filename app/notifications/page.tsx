@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getFirebaseAuth, isFirebaseConfigured } from "@/lib/firebase";
+import { getFirebaseAuth, isFirebaseConfigured, getAuthHeader } from "@/lib/firebase";
 
 interface Notification {
   id: string; title: string; body: string; type: string;
@@ -26,16 +26,25 @@ export default function Notifications() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // Load from localStorage (works without Firebase)
+    // Load from localStorage first (instant, works offline)
     const stored = localStorage.getItem("mv_notifications");
     if (stored) {
-      const list = JSON.parse(stored) as Notification[];
-      setNotifs(list);
-      // Mark all read
-      const updated = list.map(n => ({ ...n, read: true }));
-      localStorage.setItem("mv_notifications", JSON.stringify(updated));
+      try { setNotifs(JSON.parse(stored) as Notification[]); } catch {}
     }
     setLoading(false);
+
+    // Then refresh with the real, server-persisted list (created by real
+    // events: uploads analyzed, resumes generated, imports completed, ...)
+    getAuthHeader().then(headers => {
+      fetch("/api/notifications", { headers }).then(r => r.json()).then(d => {
+        if (Array.isArray(d.notifications)) {
+          const list = d.notifications as Notification[];
+          setNotifs(list);
+          const updated = list.map(n => ({ ...n, read: true }));
+          localStorage.setItem("mv_notifications", JSON.stringify(updated));
+        }
+      }).catch(() => {});
+    });
 
     // Request FCM permission if Firebase configured
     if (isFirebaseConfigured() && "Notification" in window) {
@@ -60,6 +69,7 @@ export default function Notifications() {
   const clearAll = () => {
     setNotifs([]);
     localStorage.removeItem("mv_notifications");
+    getAuthHeader().then(headers => fetch("/api/notifications", { method: "DELETE", headers }).catch(() => {}));
   };
 
   return (

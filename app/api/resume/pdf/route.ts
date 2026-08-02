@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { resolveUidLimited, isUidError } from "@/lib/authGuard";
+import { validateTemplate } from "@/lib/validate";
 import { marked } from "marked";
+
+const MAX_RESUME_CONTENT_LEN = 20000;
 
 // ── Template style definitions ─────────────────────────────────────────────────
 const TEMPLATE_STYLES: Record<string, string> = {
@@ -81,11 +84,18 @@ function buildHTML(content: string, template: string): string {
 
 export async function POST(req: NextRequest) {
   try {
-    const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-    if (uid === "local") console.warn("[Resume/PDF] No valid auth token — serving unauthenticated.");
+    const uidOrError = await resolveUidLimited(req, "resume_pdf", 10, 10 * 60_000);
+    if (isUidError(uidOrError)) return uidOrError;
 
-    const { template = "ATS", content } = await req.json();
-    if (!content) return NextResponse.json({ error: "No resume content provided" }, { status: 400 });
+    const body = await req.json().catch(() => ({}));
+    const template = validateTemplate(body.template);
+    const content: string | undefined = body.content;
+    if (!content || typeof content !== "string") {
+      return NextResponse.json({ error: "No resume content provided" }, { status: 400 });
+    }
+    if (content.length > MAX_RESUME_CONTENT_LEN) {
+      return NextResponse.json({ error: "Resume content is too long." }, { status: 400 });
+    }
 
     const html = buildHTML(content, template);
 

@@ -3,11 +3,13 @@ import { db } from "@/lib/store";
 import { linkedinFetch } from "@/lib/oauth";
 import { analyzeDoc } from "@/lib/analyze";
 import { addDoc, setProfile, getProfile } from "@/lib/hybridStore";
-import { verifyToken } from "@/lib/firebaseAdmin";
+import { resolveUidLimited, isUidError } from "@/lib/authGuard";
+import { notifyUser } from "@/lib/notify";
 
 export async function POST(req: NextRequest) {
-  const uid = await verifyToken(req.headers.get("Authorization")) ?? "local";
-  if (uid === "local") console.warn("No valid Firebase auth token — writing to shared local store.");
+  const uidOrError = await resolveUidLimited(req, "connect_linkedin", 10, 10 * 60_000);
+  if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
   const token = db.getTokens().linkedin;
   if (!token) return NextResponse.json({ error: "LinkedIn not connected" }, { status: 401 });
   try {
@@ -34,8 +36,10 @@ export async function POST(req: NextRequest) {
       entities: analysis.entities, year: String(new Date().getFullYear()),
       confidence: 95, embedding: analysis.embedding,
       embeddingSource: analysis.embeddingSource, embeddingDim: analysis.embeddingDim,
+      chunks: analysis.chunks,
       uploadedAt: new Date().toISOString(), source: "linkedin",
     }, uid);
+    await notifyUser(uid, "LinkedIn Imported", `Your LinkedIn profile for ${name} was imported.`, "upload").catch(() => {});
     return NextResponse.json({ ok: true, name, headline, email });
   } catch (e: any) {
     return NextResponse.json({ error: e?.message }, { status: 500 });

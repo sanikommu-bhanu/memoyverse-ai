@@ -7,6 +7,12 @@ export interface Entities {
   tech: string[];
 }
 
+export interface DocChunk {
+  text: string;
+  embedding: number[];
+  embeddingSource?: "cohere" | "local";
+}
+
 export interface MemDoc {
   id: string;
   title: string;
@@ -23,6 +29,8 @@ export interface MemDoc {
   embeddingDim?: number;
   uploadedAt: string;
   source?: string; // "github" | "drive" | "linkedin" | "onedrive" | "upload"
+  contentHash?: string; // SHA-256 of the raw uploaded bytes, used for duplicate detection
+  chunks?: DocChunk[]; // overlapping text chunks with their own embeddings, for retrieval over long documents
 }
 
 export interface ChatMsg {
@@ -50,9 +58,26 @@ export interface OAuthTokens {
   microsoft?: string;
 }
 
+export interface AppNotification {
+  id: string;
+  title: string;
+  body: string;
+  type: string; // "upload" | "ai" | "resume" | "portfolio" | "system" | "insight"
+  at: string;
+  read: boolean;
+}
+
+export interface LocalAuth {
+  email: string;
+  name: string;
+  passwordHash: string;
+}
+
 export interface Store {
   docs: MemDoc[];
   chat: ChatMsg[];
   profile: Profile | null;
   tokens: OAuthTokens;
+  notifications: AppNotification[];
+  localAuth: LocalAuth | null;
 }
