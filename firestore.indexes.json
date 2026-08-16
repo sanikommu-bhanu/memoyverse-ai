@@ -1,26 +1,75 @@
 {
-  "indexes": [
+  "indexes": [],
+  "fieldOverrides": [
     {
-      "collectionGroup": "docs",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "uploadedAt", "order": "DESCENDING" }
-      ]
+      "collectionGroup": "documents",
+      "fieldPath": "rawText",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "documents",
+      "fieldPath": "summary",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "documents",
+      "fieldPath": "stageHistory",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "documents",
+      "fieldPath": "entityIds",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chunks",
+      "fieldPath": "text",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chunks",
+      "fieldPath": "embedding",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "chunks",
+      "fieldPath": "entityIds",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "entities",
+      "fieldPath": "sources",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "entities",
+      "fieldPath": "aliases",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "entities",
+      "fieldPath": "conflicts",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "entities",
+      "fieldPath": "attributes",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "relations",
+      "fieldPath": "sources",
+      "indexes": []
     },
     {
       "collectionGroup": "chat",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "at", "order": "ASCENDING" }
-      ]
+      "fieldPath": "content",
+      "indexes": []
     },
     {
-      "collectionGroup": "notifications",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "at", "order": "DESCENDING" }
-      ]
+      "collectionGroup": "chat",
+      "fieldPath": "sources",
+      "indexes": []
     }
-  ],
-  "fieldOverrides": []
+  ]
 }

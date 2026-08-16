@@ -5,7 +5,7 @@ export function badRequest(message: string) {
   return NextResponse.json({ error: message }, { status: 400 });
 }
 
-const MAX_STR = { name: 120, email: 200, title: 160, location: 120, bio: 2000, avatar: 2000 };
+const MAX_STR = { name: 120, email: 200, title: 160, location: 120, bio: 2000, avatar: 2000, phone: 40 };
 
 /**
  * Validation results are returned as { error, value } rather than a discriminated
@@ -18,11 +18,11 @@ export interface ValidationResult<T> { error: string | null; value: T | null }
 /** Validates a profile POST body. Returns a cleaned Profile or an error message. */
 export function validateProfile(body: any): ValidationResult<Profile> {
   if (!body || typeof body !== "object") return { error: "Invalid profile payload.", value: null };
-  const { name, email, title, location, bio, avatar, fcmToken } = body;
+  const { name, email, title, location, bio, avatar, fcmToken, phone } = body;
   const fields: [string, any, number][] = [
     ["name", name, MAX_STR.name], ["email", email, MAX_STR.email],
     ["title", title, MAX_STR.title], ["location", location, MAX_STR.location],
-    ["bio", bio, MAX_STR.bio],
+    ["bio", bio, MAX_STR.bio], ["phone", phone, MAX_STR.phone],
   ];
   for (const [key, val, max] of fields) {
     if (val !== undefined && val !== null && typeof val !== "string") {
@@ -45,6 +45,7 @@ export function validateProfile(body: any): ValidationResult<Profile> {
     value: {
       name: name ?? "", email: email ?? "", title: title ?? "",
       location: location ?? "", bio: bio ?? "",
+      ...(phone ? { phone } : {}),
       ...(avatar ? { avatar } : {}),
       ...(fcmToken ? { fcmToken } : {}),
     },

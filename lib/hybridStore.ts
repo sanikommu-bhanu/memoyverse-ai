@@ -1,7 +1,13 @@
 /**
- * HybridStore — uses Firestore when Firebase is configured, falls back to
- * the local file-based store only when Firebase is NOT configured at all.
- * API routes import from here, not from store.ts.
+ * HybridStore — conversation, notifications and OAuth tokens.
+ *
+ * Uses Firestore when Firebase is configured, and the local file-based store
+ * only when Firebase is NOT configured at all.
+ *
+ * Documents, entities, relations and chunks moved to lib/knowledge/store.ts
+ * when the knowledge graph replaced the flat document model; what remains here
+ * is the state that is not part of the knowledge base. Profile access is kept
+ * as a thin re-export so there is still exactly one reader for it.
  *
  * Important: when Firebase IS configured but a Firestore call itself fails
  * (network blip, disabled API, quota), we do NOT fall back to the local
@@ -11,9 +17,10 @@
  * to propagate so the API route returns a real error instead of quietly
  * leaking data isolation.
  */
-import { MemDoc, ChatMsg, Profile, OAuthTokens, AppNotification } from "./types";
+import { ChatMsg, Profile, OAuthTokens, AppNotification } from "./types";
 import { db as localDB } from "./store";
 import { adminDB, isAdminConfigured } from "./firebaseAdmin";
+import { getUserProfile, setUserProfile } from "./knowledge/store";
 
 function fs() {
   return adminDB();
@@ -23,44 +30,6 @@ function fs() {
 // When Firebase is active we scope data per userId.
 // When local, userId is ignored (single-user local file).
 export const ANON = "local";
-
-// ─── Documents ───────────────────────────────────────────────────────────────
-export async function getDocs(userId = ANON): Promise<MemDoc[]> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    const snap = await db.collection("users").doc(userId).collection("docs")
-      .orderBy("uploadedAt", "desc").limit(200).get();
-    return snap.docs.map(d => d.data() as MemDoc);
-  }
-  return localDB.getDocs();
-}
-
-export async function getDoc(id: string, userId = ANON): Promise<MemDoc | undefined> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    const snap = await db.collection("users").doc(userId).collection("docs").doc(id).get();
-    return snap.exists ? (snap.data() as MemDoc) : undefined;
-  }
-  return localDB.getDoc(id);
-}
-
-export async function addDoc(doc: MemDoc, userId = ANON): Promise<void> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    await db.collection("users").doc(userId).collection("docs").doc(doc.id).set(doc);
-    return;
-  }
-  localDB.addDoc(doc);
-}
-
-export async function delDoc(id: string, userId = ANON): Promise<void> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    await db.collection("users").doc(userId).collection("docs").doc(id).delete();
-    return;
-  }
-  localDB.delDoc(id);
-}
 
 // ─── Chat ────────────────────────────────────────────────────────────────────
 export async function getChat(userId = ANON): Promise<ChatMsg[]> {
@@ -95,23 +64,15 @@ export async function clearChat(userId = ANON): Promise<void> {
 }
 
 // ─── Profile ─────────────────────────────────────────────────────────────────
+// Delegated to the knowledge store so the profile has exactly one reader and
+// one writer. Two implementations of "where does the profile live" is how the
+// resume ends up with a different name than the settings page shows.
 export async function getProfile(userId = ANON): Promise<Profile | null> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    const snap = await db.collection("users").doc(userId).get();
-    const data = snap.data();
-    return data?.profile ?? null;
-  }
-  return localDB.getProfile();
+  return getUserProfile(userId);
 }
 
 export async function setProfile(profile: Profile, userId = ANON): Promise<void> {
-  const db = fs();
-  if (db && isAdminConfigured()) {
-    await db.collection("users").doc(userId).set({ profile }, { merge: true });
-    return;
-  }
-  localDB.setProfile(profile);
+  return setUserProfile(userId, profile);
 }
 
 // ─── Notifications ───────────────────────────────────────────────────────────
@@ -151,21 +112,25 @@ export function getTokens(): OAuthTokens { return localDB.getTokens(); }
 export function setToken(p: keyof OAuthTokens, t: string) { localDB.setToken(p, t); }
 
 // ─── Wipe ────────────────────────────────────────────────────────────────────
+/**
+ * Clears conversation and notifications. The knowledge base is wiped separately
+ * by wipeKnowledge() in lib/knowledge/store.ts — the "delete everything" action
+ * calls both, and keeping them separate means clearing chat history cannot
+ * accidentally take a user's documents with it.
+ */
 export async function wipeAll(userId = ANON): Promise<void> {
   const db = fs();
   if (db && isAdminConfigured()) {
-    const [docsSnap, chatSnap, notifSnap] = await Promise.all([
-      db.collection("users").doc(userId).collection("docs").get(),
+    const [chatSnap, notifSnap] = await Promise.all([
       db.collection("users").doc(userId).collection("chat").get(),
       db.collection("users").doc(userId).collection("notifications").get(),
     ]);
     const batch = db.batch();
-    docsSnap.docs.forEach(d => batch.delete(d.ref));
     chatSnap.docs.forEach(d => batch.delete(d.ref));
     notifSnap.docs.forEach(d => batch.delete(d.ref));
-    batch.delete(db.collection("users").doc(userId));
     await batch.commit();
     return;
   }
-  localDB.wipe();
+  localDB.clearChat();
+  localDB.clearNotifications();
 }

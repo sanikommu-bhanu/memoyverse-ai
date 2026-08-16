@@ -1,105 +1,232 @@
+/**
+ * Document upload.
+ *
+ * Streams real pipeline progress back as newline-delimited JSON while the work
+ * happens, rather than returning once at the end.
+ *
+ * The reason is structural, not cosmetic. On a serverless platform the function
+ * is torn down the moment its response completes, so "return immediately and
+ * process in the background" would leave the work unfinished. Holding the
+ * connection open and writing each stage transition as it occurs is what makes
+ * the upload screen's progress reflect what the server is actually doing —
+ * previously it advanced on a timer and reached "Finalizing" before extraction
+ * had begun.
+ */
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import crypto from "crypto";
+import path from "path";
+import os from "os";
 import { extractText } from "@/lib/extract";
-import { analyzeDoc } from "@/lib/analyze";
-import { addDoc, getDocs } from "@/lib/hybridStore";
 import { adminStorage, isAdminConfigured } from "@/lib/firebaseAdmin";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
-import { toClientDoc } from "@/lib/sanitize";
-import { MemDoc } from "@/lib/types";
+import { ingestMany, type IngestInput, type PipelineEvent } from "@/lib/knowledge/pipeline";
+import { listDocuments } from "@/lib/knowledge/store";
+import { toClientDocument } from "@/lib/knowledge/present";
 
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50MB — matches the limit advertised in the upload UI
+export const maxDuration = 300;
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // matches the 50MB limit shown in the UI
+const MAX_FILES_PER_REQUEST = 20;
+
 const ALLOWED_EXTENSIONS = [
   ".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".log", ".html",
   ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp",
 ];
 
-export async function POST(req: NextRequest) {
-  try {
-    const uidOrError = await resolveUidLimited(req, "upload", 20, 10 * 60_000);
-    if (isUidError(uidOrError)) return uidOrError;
-    const uid = uidOrError;
-    const fd = await req.formData();
-    const file = fd.get("file") as File | null;
-    if (!file) return NextResponse.json({ error: "No file provided" }, { status: 400 });
+interface PreparedFile {
+  file: File;
+  tmpPath: string;
+  contentHash: string;
+  fileUrl?: string;
+}
 
-    const path = await import("path");
-    const ext = path.extname(file.name).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
-      return NextResponse.json({
-        error: `Unsupported file type "${ext || "unknown"}". Supported: ${ALLOWED_EXTENSIONS.join(", ")}`,
-      }, { status: 400 });
-    }
-    if (file.size === 0) {
-      return NextResponse.json({ error: "The file is empty." }, { status: 400 });
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      return NextResponse.json({
-        error: `File too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Max size is 50MB.`,
-      }, { status: 413 });
-    }
-
-    const bytes = await file.arrayBuffer();
-    const buf = Buffer.from(bytes);
-
-    // Duplicate detection: same bytes already uploaded by this user → return
-    // the existing document instead of creating a redundant copy.
-    const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
-    const existing = (await getDocs(uid)).find(d => d.contentHash === contentHash);
-    if (existing) {
-      return NextResponse.json({ ok: true, duplicate: true, doc: toClientDoc(existing) });
-    }
-
-    const os = await import("os");
-    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const tmp = path.join(os.tmpdir(), `mv_${Date.now()}_${safeName}`);
-    fs.writeFileSync(tmp, buf);
-
-    let fileUrl = "";
-    // Upload to Firebase Storage if configured
-    if (isAdminConfigured()) {
-      try {
-        const storage = adminStorage();
-        if (storage) {
-          const bucket = storage.bucket();
-          const dest = `users/${uid}/documents/${Date.now()}_${safeName}`;
-          await bucket.upload(tmp, { destination: dest, metadata: { contentType: file.type } });
-          const [url] = await bucket.file(dest).getSignedUrl({
-            action: "read", expires: Date.now() + 1000 * 60 * 60 * 24 * 365,
-          });
-          fileUrl = url;
-        }
-      } catch (e) { console.warn("[Upload] Firebase Storage failed, continuing:", e); }
-    }
-
-    try {
-      const rawText = await extractText(tmp, file.type, file.name);
-      const analysis = await analyzeDoc(rawText, file.name);
-      const doc: MemDoc = {
-        id: `doc_${Date.now()}_${Math.random().toString(36).slice(2,7)}`,
-        title: analysis.title, cat: analysis.cat,
-        fileName: file.name, mime: file.type,
-        rawText: rawText.slice(0, 12000),
-        summary: analysis.summary, entities: analysis.entities,
-        year: analysis.year, confidence: analysis.confidence,
-        embedding: analysis.embedding,
-        embeddingSource: analysis.embeddingSource,
-        embeddingDim: analysis.embeddingDim,
-        chunks: analysis.chunks,
-        uploadedAt: new Date().toISOString(),
-        source: "upload",
-        contentHash,
-        ...(fileUrl ? { fileUrl } : {}),
-      };
-      await addDoc(doc, uid);
-      await notifyUser(uid, "Document Analyzed", `"${doc.title}" was categorized as ${doc.cat} and added to your knowledge base.`, "ai").catch(() => {});
-      return NextResponse.json({ ok: true, doc: toClientDoc(doc) });
-    } finally {
-      try { fs.unlinkSync(tmp); } catch { }
-    }
-  } catch (e: any) {
-    return NextResponse.json({ error: e?.message || "Upload failed" }, { status: 500 });
+/** Per-file validation. Returns an error message, or null when acceptable. */
+function validateFile(file: File): string | null {
+  const ext = path.extname(file.name).toLowerCase();
+  if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    return `Unsupported file type "${ext || "unknown"}". Supported: ${ALLOWED_EXTENSIONS.join(", ")}`;
   }
+  if (file.size === 0) return "The file is empty.";
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return `File too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Max size is 50MB.`;
+  }
+  return null;
+}
+
+/** Stores the original bytes so a failed document can be retried from source. */
+async function uploadToStorage(uid: string, tmpPath: string, file: File): Promise<string | undefined> {
+  if (!isAdminConfigured()) return undefined;
+  try {
+    const storage = adminStorage();
+    if (!storage) return undefined;
+    const bucket = storage.bucket();
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const dest = `users/${uid}/documents/${Date.now()}_${safeName}`;
+    await bucket.upload(tmpPath, { destination: dest, metadata: { contentType: file.type } });
+    const [url] = await bucket.file(dest).getSignedUrl({
+      action: "read",
+      expires: Date.now() + 1000 * 60 * 60 * 24 * 365,
+    });
+    return url;
+  } catch (e) {
+    // Storage is for retention and retry, not for processing — a failure here
+    // must not stop the document being analyzed.
+    console.warn("[Upload] Firebase Storage failed, continuing without it:", e);
+    return undefined;
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const uidOrError = await resolveUidLimited(req, "upload", 40, 10 * 60_000);
+  if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
+
+  let form: FormData;
+  try {
+    form = await req.formData();
+  } catch (e: unknown) {
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "Could not read the upload." },
+      { status: 400 },
+    );
+  }
+
+  const files = form.getAll("file").filter((v): v is File => v instanceof File);
+  if (!files.length) return NextResponse.json({ error: "No file provided" }, { status: 400 });
+  if (files.length > MAX_FILES_PER_REQUEST) {
+    return NextResponse.json(
+      { error: `Too many files. Upload at most ${MAX_FILES_PER_REQUEST} at a time.` },
+      { status: 400 },
+    );
+  }
+
+  // ─── Validate and stage every file before processing any of them ───────────
+  const existing = await listDocuments(uid);
+  const seenHashes = new Map(existing.map((d) => [d.contentHash ?? "", d]));
+
+  const prepared: PreparedFile[] = [];
+  const rejected: { fileName: string; error: string }[] = [];
+  const duplicates: { fileName: string; docId: string }[] = [];
+
+  for (const file of files) {
+    const invalid = validateFile(file);
+    if (invalid) {
+      rejected.push({ fileName: file.name, error: invalid });
+      continue;
+    }
+
+    const buf = Buffer.from(await file.arrayBuffer());
+    const contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+
+    const duplicate = seenHashes.get(contentHash);
+    if (duplicate) {
+      duplicates.push({ fileName: file.name, docId: duplicate.id });
+      continue;
+    }
+    // Guards against the same file appearing twice within one request.
+    seenHashes.set(contentHash, { id: "pending" } as never);
+
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const tmpPath = path.join(os.tmpdir(), `mv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`);
+    fs.writeFileSync(tmpPath, buf);
+
+    prepared.push({
+      file,
+      tmpPath,
+      contentHash,
+      fileUrl: await uploadToStorage(uid, tmpPath, file),
+    });
+  }
+
+  if (!prepared.length) {
+    // Nothing to process — answer immediately rather than opening a stream that
+    // would carry no events.
+    const cleanupNothing = { rejected, duplicates };
+    if (duplicates.length && !rejected.length) {
+      return NextResponse.json({ ok: true, duplicate: true, ...cleanupNothing });
+    }
+    return NextResponse.json(
+      { error: rejected[0]?.error ?? "No processable files.", ...cleanupNothing },
+      { status: 400 },
+    );
+  }
+
+  const inputs: IngestInput[] = prepared.map((p) => ({
+    fileName: p.file.name,
+    mime: p.file.type || "application/octet-stream",
+    sourceType: "upload",
+    contentHash: p.contentHash,
+    ...(p.fileUrl ? { fileUrl: p.fileUrl } : {}),
+    getText: () => extractText(p.tmpPath, p.file.type, p.file.name),
+  }));
+
+  // ─── Stream progress while the pipeline runs ───────────────────────────────
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (obj: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+        } catch {
+          // The client disconnected. Processing continues so the work already
+          // paid for is not thrown away; only the reporting stops.
+        }
+      };
+
+      send({ type: "start", total: inputs.length, rejected, duplicates });
+
+      try {
+        const results = await ingestMany(uid, inputs, (event: PipelineEvent) => {
+          send(event);
+        });
+
+        const completed = results.filter((r) => r.doc.stage === "completed");
+        const failed = results.filter((r) => r.doc.stage === "failed");
+
+        if (completed.length) {
+          const first = completed[0];
+          const title = first.doc.title;
+          await notifyUser(
+            uid,
+            completed.length === 1 ? "Document analyzed" : `${completed.length} documents analyzed`,
+            completed.length === 1
+              ? `"${title}" produced ${first.stats?.entityCount ?? 0} knowledge records.`
+              : `${completed.length} documents were added to your knowledge base.`,
+            "ai",
+          ).catch(() => {});
+        }
+
+        send({
+          type: "complete",
+          documents: results.map((r) => toClientDocument(r.doc)),
+          stats: results.map((r) => ({ docId: r.doc.id, ...(r.stats ?? {}) })),
+          completed: completed.length,
+          failed: failed.length,
+          rejected,
+          duplicates,
+        });
+      } catch (e: unknown) {
+        send({ type: "fatal", error: e instanceof Error ? e.message : String(e) });
+      } finally {
+        for (const p of prepared) {
+          try {
+            fs.unlinkSync(p.tmpPath);
+          } catch {
+            /* already removed */
+          }
+        }
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }

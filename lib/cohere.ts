@@ -215,13 +215,100 @@ export async function embed(text: string, isQuery = false): Promise<{values: num
 }
 
 /**
+ * Embeds many texts in a single API call.
+ *
+ * Cohere's embed endpoint accepts up to 96 inputs per request, and the trial
+ * key's rate limit is counted per *request*, not per text. Embedding a
+ * 24-chunk document one chunk at a time therefore costs 24 slots against a
+ * 5-per-minute limit — nearly five minutes of throttled waiting for one upload.
+ * Batching turns that into a single call, which is what makes chunk-level
+ * retrieval affordable on a free key.
+ */
+const EMBED_BATCH_SIZE = 96;
+
+export async function embedBatch(
+  texts: string[],
+  isQuery = false
+): Promise<{ values: number[][], source: "cohere" | "local", dim: number }> {
+  if (!texts.length) return { values: [], source: "local", dim: 0 };
+
+  const localAll = () => {
+    const values = texts.map(t => localEmbed(t));
+    return { values, source: "local" as const, dim: values[0]?.length ?? 0 };
+  };
+
+  if (!hasKey()) {
+    try {
+      if (await isOllamaAvailable()) {
+        const values: number[][] = [];
+        for (const t of texts) values.push(await ollamaEmbed(t));
+        console.log(`[Embed] ${texts.length} chunk(s) served by Ollama`);
+        return { values, source: "local", dim: values[0]?.length ?? 0 };
+      }
+    } catch (e: any) {
+      console.warn("[Embed] Ollama batch failed:", e.message);
+    }
+    return localAll();
+  }
+
+  try {
+    const values: number[][] = [];
+    for (let i = 0; i < texts.length; i += EMBED_BATCH_SIZE) {
+      const slice = texts.slice(i, i + EMBED_BATCH_SIZE);
+      const batch = await withRetry(async () => {
+        await embedQueue.enqueue();
+        const res = await withTimeout(fetch("https://api.cohere.com/v1/embed", {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${KEY}`,
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+          },
+          body: JSON.stringify({
+            model: "embed-english-v3.0",
+            texts: slice.map(t => t.slice(0, 8000)),
+            input_type: isQuery ? "search_query" : "search_document",
+            embedding_types: ["float"]
+          })
+        }), 30000);
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || "Failed to embed with Cohere");
+        const out = data.embeddings?.float;
+        if (!Array.isArray(out) || out.length !== slice.length) {
+          throw new Error(`Cohere returned ${out?.length ?? 0} embeddings for ${slice.length} texts`);
+        }
+        return out as number[][];
+      });
+      values.push(...batch);
+    }
+    console.log(`[Embed] ${texts.length} chunk(s) served by Cohere (${values[0]?.length ?? 0}-dim)`);
+    return { values, source: "cohere", dim: values[0]?.length ?? 0 };
+  } catch (e: any) {
+    console.warn(`[Embed] Cohere batch failed: ${e?.message} — falling back to local`);
+    try {
+      if (await isOllamaAvailable()) {
+        const values: number[][] = [];
+        for (const t of texts) values.push(await ollamaEmbed(t));
+        return { values, source: "local", dim: values[0]?.length ?? 0 };
+      }
+    } catch { /* fall through to the deterministic local embedder */ }
+    return localAll();
+  }
+}
+
+/**
  * Generate text using Cohere command-r. Falls back to Ollama if key is absent.
  * `json` forces Cohere's structured JSON output mode — only pass it for
  * callers that actually parse the result as JSON (see analyze.ts). Forcing
  * json_object mode on prose/markdown prompts (chat answers, resumes) makes
  * Cohere wrap or mangle the output instead of returning readable text.
  */
-export async function generate(prompt: string, maxTokens = 800, opts: { json?: boolean } = {}): Promise<string> {
+export async function generate(
+  prompt: string,
+  maxTokens = 800,
+  opts: { json?: boolean; timeoutMs?: number } = {}
+): Promise<string> {
   if (!hasKey()) {
     try {
       if (await isOllamaAvailable()) {
@@ -251,7 +338,10 @@ export async function generate(prompt: string, maxTokens = 800, opts: { json?: b
         temperature: 0.1,
         ...(opts.json ? { response_format: { type: "json_object" } } : {}),
       })
-    }), 20000); // 20 seconds timeout for generation
+      // Structured knowledge extraction returns far more tokens than a chat
+      // answer and needs a correspondingly longer ceiling; callers that know
+      // they are asking for a large document pass their own timeout.
+    }), opts.timeoutMs ?? 20000);
 
     const data = await res.json();
     if (!res.ok) {

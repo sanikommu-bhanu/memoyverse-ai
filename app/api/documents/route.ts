@@ -1,16 +1,42 @@
+/**
+ * Document listing and deletion.
+ *
+ * Deletion cascades: removing a document also removes its chunks and its
+ * provenance from every entity and relation it evidenced, deleting any that are
+ * left with no remaining source. Keeping an unsourced skill in the graph would
+ * leave a claim on the user's resume that no document supports, which is the
+ * one thing this system must never do.
+ */
 import { NextRequest, NextResponse } from "next/server";
-import { getDocs, delDoc, wipeAll } from "@/lib/hybridStore";
 import { resolveUid, isUidError } from "@/lib/authGuard";
-import { toClientDoc } from "@/lib/sanitize";
+import {
+  deleteDocumentCascade,
+  listDocuments,
+  listEntities,
+  wipeKnowledge,
+} from "@/lib/knowledge/store";
+import { indexEntitiesByDocument, toClientDocument } from "@/lib/knowledge/present";
+import { documentStats } from "@/lib/knowledge/profile";
+import { wipeAll } from "@/lib/hybridStore";
 
 export async function GET(req: NextRequest) {
   const uidOrError = await resolveUid(req);
   if (isUidError(uidOrError)) return uidOrError;
+  const uid = uidOrError;
+
   try {
-    const docs = await getDocs(uidOrError);
-    return NextResponse.json({ docs: docs.map(toClientDoc) });
-  } catch (e: any) {
-    return NextResponse.json({ error: e?.message || "Failed to load documents" }, { status: 500 });
+    const [documents, entities] = await Promise.all([listDocuments(uid), listEntities(uid)]);
+    const byDoc = indexEntitiesByDocument(entities);
+
+    return NextResponse.json({
+      docs: documents.map((d) => toClientDocument(d, byDoc.get(d.id) ?? [])),
+      stats: documentStats(documents),
+    });
+  } catch (e: unknown) {
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "Failed to load documents" },
+      { status: 500 },
+    );
   }
 }
 
@@ -18,15 +44,27 @@ export async function DELETE(req: NextRequest) {
   const uidOrError = await resolveUid(req);
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
+
   const body = await req.json().catch(() => null);
-  if (!body?.id || (typeof body.id !== "string")) {
-    return NextResponse.json({ error: "No id" }, { status: 400 });
+  const id = body?.id;
+  if (!id || typeof id !== "string") {
+    return NextResponse.json({ error: "No document id provided" }, { status: 400 });
   }
+
   try {
-    if (body.id === "__ALL__") { await wipeAll(uid); return NextResponse.json({ ok: true }); }
-    await delDoc(body.id, uid);
+    if (id === "__ALL__") {
+      // "Delete everything" means everything: the knowledge base, and the
+      // conversation and notifications that reference it.
+      await wipeKnowledge(uid);
+      await wipeAll(uid).catch(() => {});
+      return NextResponse.json({ ok: true, wiped: true });
+    }
+    await deleteDocumentCascade(uid, id);
     return NextResponse.json({ ok: true });
-  } catch (e: any) {
-    return NextResponse.json({ error: e?.message || "Delete failed" }, { status: 500 });
+  } catch (e: unknown) {
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "Delete failed" },
+      { status: 500 },
+    );
   }
 }

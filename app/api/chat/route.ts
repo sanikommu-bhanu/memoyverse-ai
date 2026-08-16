@@ -32,7 +32,10 @@ export async function POST(req: NextRequest) {
           if (evt.type === "sources") { sources = evt.sources; send(evt); }
           else if (evt.type === "delta") { send(evt); }
           else if (evt.type === "done") {
-            const aMsg: ChatMsg = { id: `a${Date.now()}`, role: "assistant", content: evt.answer, sources, at: new Date().toISOString() };
+            const aMsg: ChatMsg = {
+              id: `a${Date.now()}`, role: "assistant", content: evt.answer,
+              sources, grounded: evt.grounded, at: new Date().toISOString(),
+            };
             await addChat(aMsg, uid);
             send({ type: "done", msg: aMsg });
           }

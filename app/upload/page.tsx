@@ -3,7 +3,27 @@ import { useRef, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { getAuthHeader } from "@/lib/firebase";
 
-const STEPS = ["Scanning document…","Extracting text (OCR)…","Identifying skills…","Detecting entities…","Generating embedding…","Building knowledge graph…","Finalizing…"];
+/**
+ * The processing steps, in the order the server runs them. Each maps to a real
+ * pipeline stage — the step list advances only when the server reports that
+ * stage has been entered, rather than on a timer. The previous version
+ * incremented every 700ms and could show "Finalizing" while text extraction
+ * was still running, which meant the screen was telling the user something the
+ * server had not done.
+ */
+const STEPS: { stage: string; label: string }[] = [
+  { stage: "uploaded", label: "Scanning document…" },
+  { stage: "extracting", label: "Extracting text (OCR)…" },
+  { stage: "analyzing", label: "Identifying skills…" },
+  { stage: "structuring", label: "Detecting entities…" },
+  { stage: "embedding", label: "Generating embedding…" },
+  { stage: "indexing", label: "Building knowledge graph…" },
+  { stage: "completed", label: "Finalizing…" },
+];
+
+const STAGE_INDEX: Record<string, number> = Object.fromEntries(
+  STEPS.map((s, i) => [s.stage, i]),
+);
 
 const SOURCES = [
   {k:"camera",l:"Camera",e:"📷"},
@@ -17,12 +37,26 @@ const SOURCES = [
   {k:"link",l:"Link / URL",e:"🔗"},
 ];
 
-function ProcessingUI({prog,step}:{prog:number;step:number}){
-  const r=68,c=2*Math.PI*r,off=c-(c*prog/100);
+interface Progress {
+  prog: number;
+  step: number;
+  /** Populated for multi-file runs so the user knows where they are. */
+  current?: number;
+  total?: number;
+  label?: string;
+}
+
+function ProcessingUI({ prog, step, current, total, label }: Progress) {
+  const r = 68, c = 2 * Math.PI * r, off = c - (c * prog / 100);
   return (
     <div style={{minHeight:"100dvh",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",background:"#fff",padding:"40px 32px"}}>
-      <h2 style={{fontSize:20,fontWeight:700,textAlign:"center",marginBottom:6}}>Processing Your Document</h2>
-      <p style={{fontSize:13,color:"#9A9A9E",textAlign:"center",marginBottom:40}}>Our AI is understanding your content</p>
+      <h2 style={{fontSize:20,fontWeight:700,textAlign:"center",marginBottom:6}}>
+        {total && total > 1 ? `Processing ${total} Documents` : "Processing Your Document"}
+      </h2>
+      <p style={{fontSize:13,color:"#9A9A9E",textAlign:"center",marginBottom:40}}>
+        {total && total > 1 && current ? `File ${current} of ${total} — ` : ""}
+        {label || "Our AI is understanding your content"}
+      </p>
       <svg width={160} height={160} style={{marginBottom:40}}>
         <circle cx={80} cy={80} r={r} fill="none" stroke="#F5F5F7" strokeWidth={10}/>
         <circle cx={80} cy={80} r={r} fill="none" stroke="#111" strokeWidth={10}
@@ -32,11 +66,11 @@ function ProcessingUI({prog,step}:{prog:number;step:number}){
       </svg>
       <div style={{width:"100%",maxWidth:320,display:"flex",flexDirection:"column",gap:14}}>
         {STEPS.map((s,i)=>(
-          <div key={s} style={{display:"flex",alignItems:"center",gap:12,opacity:i>step?.5:1,transition:"opacity .3s"}}>
+          <div key={s.stage} style={{display:"flex",alignItems:"center",gap:12,opacity:i>step?.5:1,transition:"opacity .3s"}}>
             <div style={{width:22,height:22,borderRadius:"50%",background:i<step?"#16a34a":i===step?"#111":"#F5F5F7",border:i>=step&&i!==step?"1.5px solid #EAEAEA":"none",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,transition:"background .3s"}}>
               {i<step?<span style={{color:"#fff",fontSize:11,fontWeight:700}}>✓</span>:i===step?<div className="anim-spin" style={{width:10,height:10,border:"2px solid rgba(255,255,255,0.4)",borderTopColor:"#fff",borderRadius:"50%"}}/>:null}
             </div>
-            <span style={{fontSize:13,fontWeight:i===step?600:400,color:i<=step?"#111":"#9A9A9E"}}>{s}</span>
+            <span style={{fontSize:13,fontWeight:i===step?600:400,color:i<=step?"#111":"#9A9A9E"}}>{s.label}</span>
           </div>
         ))}
       </div>
@@ -50,70 +84,233 @@ export default function Upload() {
   const camRef = useRef<HTMLInputElement>(null);
   const [drag, setDrag] = useState(false);
   const [proc, setProc] = useState(false);
-  const [prog, setProg] = useState(0);
-  const [step, setStep] = useState(0);
+  const [progress, setProgress] = useState<Progress>({ prog: 0, step: 0 });
   const [err, setErr] = useState("");
+  const [notice, setNotice] = useState("");
 
-  const runUpload = async (file: File) => {
-    setProc(true); setProg(0); setStep(0); setErr("");
-    const iv = setInterval(() => {
-      setProg(p => { const n=Math.min(p + 10 + Math.random()*8, 88); return n; });
-      setStep(s => Math.min(s+1, STEPS.length-2));
-    }, 700);
-    try {
-      const fd = new FormData(); fd.append("file", file);
-      const headers = await getAuthHeader();
-      const res = await fetch("/api/upload", { method:"POST", headers, body:fd });
-      clearInterval(iv);
-      if (!res.ok) { const e = await res.json(); throw new Error(e.error||"Upload failed"); }
-      const { doc } = await res.json();
-      setProg(100); setStep(STEPS.length-1);
-      await new Promise(r => setTimeout(r, 600));
-      router.push(`/document/${doc.id}`);
-    } catch(e:any) {
-      clearInterval(iv); setErr(e.message); setProc(false);
+  /**
+   * Reads the server's newline-delimited JSON progress stream, invoking
+   * `onEvent` for each event. NDJSON rather than SSE because these responses
+   * carry one object per line with no need for event-type framing.
+   */
+  const readNdjson = async (res: Response, onEvent: (e: any) => void) => {
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error("The server did not return a progress stream.");
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        try { onEvent(JSON.parse(line)); } catch { /* partial or keep-alive line */ }
+      }
+    }
+    if (buffer.trim()) {
+      try { onEvent(JSON.parse(buffer.trim())); } catch { /* trailing fragment */ }
     }
   };
 
-  const onFiles = (files: FileList|null) => { if(files?.[0]) runUpload(files[0]); };
-  const onDrop = useCallback((e: React.DragEvent) => { e.preventDefault(); setDrag(false); onFiles(e.dataTransfer.files); }, []);
+  const runUpload = async (files: File[]) => {
+    setProc(true);
+    setErr("");
+    setNotice("");
+    setProgress({ prog: 0, step: 0, total: files.length, current: 1 });
+
+    try {
+      const fd = new FormData();
+      for (const f of files) fd.append("file", f);
+
+      const headers = await getAuthHeader();
+      const res = await fetch("/api/upload", { method: "POST", headers, body: fd });
+
+      // Validation failures answer with JSON rather than a stream.
+      if (!res.ok || !res.headers.get("Content-Type")?.includes("ndjson")) {
+        const data = await res.json().catch(() => ({}));
+        if (data.duplicate) {
+          setProc(false);
+          setNotice("You have already uploaded that file.");
+          return;
+        }
+        throw new Error(data.error || "Upload failed");
+      }
+
+      let total = files.length;
+      let finished = 0;
+      let firstDocId = "";
+      let completedCount = 0;
+      let failedCount = 0;
+      const failures: string[] = [];
+
+      await readNdjson(res, (evt) => {
+        if (evt.type === "start") {
+          total = evt.total ?? total;
+          if (evt.rejected?.length) {
+            failures.push(...evt.rejected.map((r: any) => `${r.fileName}: ${r.error}`));
+          }
+          if (evt.duplicates?.length) {
+            failures.push(
+              ...evt.duplicates.map((d: any) => `${d.fileName}: already in your knowledge base`),
+            );
+          }
+          setProgress((p) => ({ ...p, total, current: 1 }));
+        } else if (evt.type === "stage") {
+          setProgress({
+            prog: Math.round(((finished + evt.progress / 100) / total) * 100),
+            step: STAGE_INDEX[evt.stage] ?? 0,
+            current: Math.min(finished + 1, total),
+            total,
+            label: evt.message,
+          });
+          if (evt.stage === "completed") {
+            finished++;
+            completedCount++;
+          }
+        } else if (evt.type === "error") {
+          finished++;
+          failedCount++;
+          failures.push(evt.error);
+        } else if (evt.type === "complete") {
+          firstDocId = evt.documents?.find((d: any) => d.stage === "completed")?.id
+            ?? evt.documents?.[0]?.id
+            ?? "";
+          completedCount = evt.completed ?? completedCount;
+          failedCount = evt.failed ?? failedCount;
+        } else if (evt.type === "fatal") {
+          throw new Error(evt.error);
+        }
+      });
+
+      if (completedCount === 0) {
+        // Every file failed — stay on this screen and say why rather than
+        // navigating to a document that has nothing in it.
+        setProc(false);
+        setErr(failures[0] || "None of the files could be processed.");
+        return;
+      }
+
+      setProgress((p) => ({ ...p, prog: 100, step: STEPS.length - 1 }));
+      await new Promise((r) => setTimeout(r, 500));
+
+      if (failedCount > 0) {
+        setProc(false);
+        setNotice(
+          `${completedCount} document${completedCount === 1 ? "" : "s"} processed. ${failedCount} failed — retry from the document list.`,
+        );
+        return;
+      }
+
+      // A single upload opens straight into its document; a batch goes to the
+      // library, since there is no one document to show.
+      router.push(completedCount === 1 && firstDocId ? `/document/${firstDocId}` : "/journey");
+    } catch (e: any) {
+      setErr(e?.message || "Upload failed");
+      setProc(false);
+    }
+  };
+
+  const onFiles = (files: FileList | null) => {
+    const list = files ? Array.from(files) : [];
+    if (list.length) runUpload(list);
+  };
+
+  const onDrop = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    setDrag(false);
+    onFiles(e.dataTransfer.files);
+  }, []);
+
+  /** Runs a connector import, which streams progress in the same NDJSON shape. */
+  const runConnector = async (endpoint: string, label: string) => {
+    setProc(true);
+    setErr("");
+    setNotice("");
+    setProgress({ prog: 0, step: 0 });
+
+    try {
+      const res = await fetch(endpoint, { method: "POST", headers: await getAuthHeader() });
+
+      if (!res.headers.get("Content-Type")?.includes("ndjson")) {
+        const data = await res.json().catch(() => ({}));
+        setProc(false);
+        if (!res.ok) {
+          if (res.status === 401) {
+            router.push("/settings");
+            return;
+          }
+          setErr(data.error || `${label} import failed`);
+          return;
+        }
+        setNotice(data.message || `${label}: nothing new to import.`);
+        return;
+      }
+
+      let total = 1;
+      let finished = 0;
+      let imported = 0;
+
+      await readNdjson(res, (evt) => {
+        if (evt.type === "start") {
+          total = evt.total ?? 1;
+          setProgress({ prog: 0, step: 0, total, current: 1 });
+        } else if (evt.type === "stage") {
+          setProgress({
+            prog: Math.round(((finished + evt.progress / 100) / total) * 100),
+            step: STAGE_INDEX[evt.stage] ?? 0,
+            current: Math.min(finished + 1, total),
+            total,
+            label: evt.message,
+          });
+          if (evt.stage === "completed") finished++;
+        } else if (evt.type === "error") {
+          finished++;
+        } else if (evt.type === "complete") {
+          imported = evt.count ?? 0;
+        } else if (evt.type === "fatal") {
+          throw new Error(evt.error);
+        }
+      });
+
+      setProc(false);
+      if (imported > 0) {
+        router.push("/journey");
+      } else {
+        setNotice(`${label}: nothing new was imported.`);
+      }
+    } catch (e: any) {
+      setProc(false);
+      setErr(e?.message || `${label} import failed`);
+    }
+  };
 
   const handleSource = async (k: string) => {
-    if (k==="files") { fileRef.current?.click(); return; }
-    if (k==="camera") { camRef.current?.click(); return; }
-    if (k==="gallery") { fileRef.current?.click(); return; }
-    if (k==="github") {
-      const r = await fetch("/api/connect/github", {method:"POST", headers: await getAuthHeader()});
-      const d = await r.json();
-      if (d.error==="GitHub not connected") router.push("/settings");
-      else { alert(`✅ Imported ${d.count} GitHub repos!`); router.push("/home"); }
+    if (k === "files" || k === "gallery") { fileRef.current?.click(); return; }
+    if (k === "camera") { camRef.current?.click(); return; }
+    if (k === "github") return runConnector("/api/connect/github", "GitHub");
+    if (k === "drive") return runConnector("/api/connect/drive", "Google Drive");
+    if (k === "onedrive") return runConnector("/api/connect/onedrive", "OneDrive");
+
+    if (k === "linkedin") {
+      setErr("");
+      const res = await fetch("/api/connect/linkedin", { method: "POST", headers: await getAuthHeader() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401) { router.push("/settings"); return; }
+        setErr(data.error || "LinkedIn import failed");
+        return;
+      }
+      setNotice(data.message || "LinkedIn profile imported.");
       return;
     }
-    if (k==="drive") {
-      const r = await fetch("/api/connect/drive", {method:"POST", headers: await getAuthHeader()});
-      const d = await r.json();
-      if (d.error?.includes("not connected")) router.push("/settings");
-      else { alert(`✅ Imported ${d.count} Drive files!`); router.push("/home"); }
-      return;
-    }
-    if (k==="linkedin") {
-      const r = await fetch("/api/connect/linkedin", {method:"POST", headers: await getAuthHeader()});
-      const d = await r.json();
-      if (d.error?.includes("not connected")) router.push("/settings");
-      else { alert(`✅ LinkedIn profile imported!`); router.push("/home"); }
-      return;
-    }
-    if (k==="onedrive") {
-      const r = await fetch("/api/connect/onedrive", {method:"POST", headers: await getAuthHeader()});
-      const d = await r.json();
-      if (d.error?.includes("not connected")) router.push("/settings");
-      else { alert(`✅ Imported ${d.count} OneDrive files!`); router.push("/home"); }
-      return;
-    }
-    alert(`Connect ${k} in Settings to enable this integration.`);
+
+    setNotice(`${k} is not connected. Add it in Settings to enable this source.`);
   };
 
-  if (proc) return <ProcessingUI prog={prog} step={step}/>;
+  if (proc) return <ProcessingUI {...progress} />;
 
   return (
     <div style={{minHeight:"100dvh",background:"#fff",padding:"56px 20px 20px"}}>
@@ -129,9 +326,10 @@ export default function Upload() {
       </div>
 
       {err && <div style={{background:"#FEF2F2",border:"1px solid #FECACA",borderRadius:16,padding:"12px 16px",marginBottom:16,fontSize:13,color:"#DC2626"}}>{err}</div>}
+      {notice && <div style={{background:"#F0F9FF",border:"1px solid #BAE6FD",borderRadius:16,padding:"12px 16px",marginBottom:16,fontSize:13,color:"#0369A1"}}>{notice}</div>}
 
       {/* Hidden inputs */}
-      <input ref={fileRef} type="file" hidden accept=".pdf,.docx,.txt,.csv,.md,.json" onChange={e=>onFiles(e.target.files)}/>
+      <input ref={fileRef} type="file" hidden multiple accept=".pdf,.docx,.txt,.csv,.md,.json,.html,.png,.jpg,.jpeg,.webp" onChange={e=>onFiles(e.target.files)}/>
       <input ref={camRef} type="file" hidden accept="image/*" capture="environment" onChange={e=>onFiles(e.target.files)}/>
 
       {/* Drop zone */}
@@ -140,8 +338,8 @@ export default function Upload() {
         style={{border:`2px dashed ${drag?"#111":"#EAEAEA"}`,borderRadius:28,padding:"48px 24px",
           textAlign:"center",background:drag?"#F5F5F7":"#FAFAFA",cursor:"pointer",marginBottom:28,transition:"all .2s"}}>
         <div style={{fontSize:36,marginBottom:12}}>☁️</div>
-        <p style={{fontWeight:600,color:"#111",marginBottom:4}}>Drag & drop files here</p>
-        <p style={{fontSize:13,color:"#9A9A9E"}}>or tap to browse</p>
+        <p style={{fontWeight:600,color:"#111",marginBottom:4}}>Drag &amp; drop files here</p>
+        <p style={{fontSize:13,color:"#9A9A9E"}}>or tap to browse — you can select several at once</p>
       </div>
 
       {/* Sources grid */}
@@ -157,7 +355,7 @@ export default function Upload() {
       </div>
 
       <p style={{textAlign:"center",fontSize:11,color:"#9A9A9E"}}>
-        We support PDF, DOC, DOCX, TXT, PPT, PNG, JPG. Max 50MB.
+        We support PDF, DOCX, TXT, MD, CSV, JSON, HTML, PNG and JPG. Max 50MB per file, 20 files at a time.
       </p>
     </div>
   );

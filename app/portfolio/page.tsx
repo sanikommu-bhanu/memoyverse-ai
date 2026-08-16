@@ -3,33 +3,94 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getAuthHeader } from "@/lib/firebase";
 
-const SECTIONS = ["About Me","Projects","Skills","Certifications","Experience","Contact"];
-const PROJ_IMGS = ["1555066931-4365d14bab8c","1517694712202-14dd9538aa97","1607799279861-4dd421887fb3"];
+/**
+ * The portfolio builder.
+ *
+ * "Generate" calls the server and reports what was actually produced. The
+ * previous implementation waited 1200ms on a timer and then declared the
+ * portfolio ready — nothing was generated, and the section toggles below had no
+ * effect on anything. Both are wired to the real endpoint now.
+ */
+
+const SECTIONS = ["About Me", "Projects", "Skills", "Certifications", "Experience", "Contact"];
+
+interface BuildResult {
+  counts: Record<string, number>;
+  sourceDocumentCount: number;
+  hasAbout: boolean;
+  ai: { used: boolean; rejected: number; error?: string };
+}
 
 export default function Portfolio() {
   const router = useRouter();
   const [selected, setSelected] = useState<string[]>(SECTIONS);
   const [building, setBuilding] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [result, setResult] = useState<BuildResult | null>(null);
+  const [error, setError] = useState("");
   const [profile, setProfile] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
 
-  useEffect(()=>{
-    getAuthHeader().then(headers => {
-      fetch("/api/profile", { headers }).then(r=>r.json()).then(d=>setProfile(d.profile));
-      fetch("/api/documents", { headers }).then(r=>r.json()).then(d=>{
-        setProjects((d.docs||[]).filter((x:any)=>x.cat==="Projects").slice(0,3));
-      });
+  useEffect(() => {
+    getAuthHeader().then(async (headers) => {
+      const [profileRes, knowledgeRes] = await Promise.all([
+        fetch("/api/profile", { headers }),
+        fetch("/api/knowledge", { headers }),
+      ]);
+      setProfile((await profileRes.json()).profile);
+      const knowledge = await knowledgeRes.json();
+      setProjects((knowledge.projects ?? []).slice(0, 4));
     });
-  },[]);
+  }, []);
 
-  const toggle = (s:string) => setSelected(c=>c.includes(s)?c.filter(x=>x!==s):[...c,s]);
+  const toggle = (s: string) =>
+    setSelected((c) => (c.includes(s) ? c.filter((x) => x !== s) : [...c, s]));
 
   const build = async () => {
     setBuilding(true);
-    await new Promise(r=>setTimeout(r,1200));
-    setBuilding(false); setReady(true);
+    setError("");
+    setResult(null);
+    try {
+      const headers: any = { "Content-Type": "application/json", ...(await getAuthHeader()) };
+      const res = await fetch("/api/portfolio", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sections: selected }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Portfolio generation failed");
+      setResult(data);
+    } catch (e: any) {
+      setError(e?.message || "Portfolio generation failed");
+    } finally {
+      setBuilding(false);
+    }
   };
+
+  /** Opens or downloads the page with the same section selection used to build. */
+  const portfolioUrl = async () => {
+    const h = await getAuthHeader();
+    const token = h.Authorization ? h.Authorization.split(" ")[1] : "";
+    const params = new URLSearchParams();
+    if (token) params.set("token", token);
+    params.set("sections", selected.join(","));
+    return `/api/portfolio?${params}`;
+  };
+
+  const preview = async () => window.open(await portfolioUrl(), "_blank");
+
+  const download = async () => {
+    const headers = await getAuthHeader();
+    const params = new URLSearchParams({ sections: selected.join(",") });
+    const html = await fetch(`/api/portfolio?${params}`, { headers }).then((r) => r.text());
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    a.download = `${(profile?.name || "portfolio").toLowerCase().replace(/\s+/g, "-")}.html`;
+    a.click();
+  };
+
+  const totalItems = result
+    ? Object.values(result.counts).reduce((a, b) => a + b, 0)
+    : 0;
 
   return (
     <div style={{minHeight:"100dvh",background:"#fff",paddingTop:56}}>
@@ -41,36 +102,41 @@ export default function Portfolio() {
           <h1 style={{fontSize:18,fontWeight:700,color:"#111",margin:0}}>AI Portfolio Generator</h1>
           <p style={{fontSize:12,color:"#9A9A9E",margin:0}}>Build your portfolio in minutes</p>
         </div>
-        {ready && <button onClick={async()=>{
-          const h = await getAuthHeader();
-          const token = h.Authorization ? h.Authorization.split(" ")[1] : "";
-          window.open(`/api/portfolio${token ? `?token=${token}` : ""}`,"_blank");
-        }} style={{marginLeft:"auto",background:"#F5F5F7",border:"1px solid #EAEAEA",borderRadius:12,padding:"7px 14px",fontSize:12,fontWeight:600,cursor:"pointer",color:"#111"}}>Preview →</button>}
+        {result && (
+          <button onClick={preview} style={{marginLeft:"auto",background:"#F5F5F7",border:"1px solid #EAEAEA",borderRadius:12,padding:"7px 14px",fontSize:12,fontWeight:600,cursor:"pointer",color:"#111"}}>
+            Preview →
+          </button>
+        )}
       </div>
 
       <div style={{padding:"20px"}}>
-        {/* Cover preview */}
-        <div style={{position:"relative",height:160,borderRadius:24,overflow:"hidden",marginBottom:20}}>
-          <img src="https://images.unsplash.com/photo-1607799279861-4dd421887fb3?w=800&q=80" alt="portfolio" style={{width:"100%",height:"100%",objectFit:"cover"}}/>
-          <div style={{position:"absolute",inset:0,background:"linear-gradient(to top,rgba(0,0,0,.7),transparent)"}}/>
-          <div style={{position:"absolute",bottom:16,left:16}}>
-            <p style={{color:"#fff",fontWeight:700,fontSize:17,margin:0}}>{profile?.name||"Your Name"}</p>
-            <p style={{color:"rgba(255,255,255,.75)",fontSize:12,margin:0}}>{profile?.title||"AI Enthusiast & Developer"}</p>
-          </div>
+        {/* Header card — the user's own details, not a stock photo */}
+        <div style={{
+          position:"relative",borderRadius:24,overflow:"hidden",marginBottom:20,padding:"28px 20px",
+          background:"linear-gradient(135deg,#0f172a,#312e81)",
+        }}>
+          <p style={{color:"#fff",fontWeight:700,fontSize:19,margin:0}}>{profile?.name || "Your Name"}</p>
+          <p style={{color:"rgba(255,255,255,.72)",fontSize:12,margin:"4px 0 0"}}>
+            {profile?.title || "Add a title in Profile, or upload a resume"}
+          </p>
+          {profile?.location && (
+            <p style={{color:"rgba(255,255,255,.55)",fontSize:11,margin:"6px 0 0"}}>{profile.location}</p>
+          )}
         </div>
 
-        {/* Projects preview */}
-        {projects.length>0 && (
+        {/* Projects preview — from the knowledge base */}
+        {projects.length > 0 && (
           <div style={{marginBottom:20}}>
-            <p style={{fontSize:11,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,marginBottom:10}}>Projects ({projects.length})</p>
-            <div style={{display:"flex",gap:10,overflowX:"auto"}}>
-              {projects.map((p,i)=>(
-                <div key={p.id} style={{minWidth:120,flexShrink:0,borderRadius:16,overflow:"hidden",border:"1px solid #EAEAEA"}}>
-                  <img src={`https://images.unsplash.com/photo-${PROJ_IMGS[i%3]}?w=300&q=70`} alt={p.title} style={{width:"100%",height:80,objectFit:"cover"}}/>
-                  <div style={{padding:"8px 10px",background:"#F5F5F7"}}>
-                    <p style={{fontSize:11,fontWeight:600,color:"#111",margin:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.title}</p>
-                    <p style={{fontSize:10,color:"#9A9A9E",margin:0}}>{p.year}</p>
-                  </div>
+            <p style={{fontSize:11,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,marginBottom:10}}>
+              Projects ({projects.length})
+            </p>
+            <div style={{display:"flex",gap:10,overflowX:"auto",paddingBottom:4}}>
+              {projects.map((p:any)=>(
+                <div key={p.id} style={{minWidth:150,flexShrink:0,borderRadius:16,border:"1px solid #EAEAEA",padding:12,background:"#F5F5F7"}}>
+                  <p style={{fontSize:12,fontWeight:600,color:"#111",margin:0,lineHeight:1.35}}>{p.name}</p>
+                  <p style={{fontSize:10,color:"#9A9A9E",margin:"4px 0 0"}}>
+                    {p.evidenceCount} source{p.evidenceCount===1?"":"s"}
+                  </p>
                 </div>
               ))}
             </div>
@@ -91,7 +157,13 @@ export default function Portfolio() {
           ))}
         </div>
 
-        {!ready ? (
+        {error && (
+          <div style={{background:"#FEF2F2",border:"1px solid #FECACA",borderRadius:20,padding:16,marginBottom:16,fontSize:13,color:"#DC2626",lineHeight:1.5}}>
+            {error}
+          </div>
+        )}
+
+        {!result ? (
           <button onClick={build} disabled={building} className="btn btn-primary btn-full" style={{fontSize:15}}>
             {building ? (
               <span style={{display:"flex",alignItems:"center",gap:10}}>
@@ -102,24 +174,38 @@ export default function Portfolio() {
           </button>
         ) : (
           <div className="anim-up" style={{display:"flex",flexDirection:"column",gap:10}}>
-            <div style={{background:"#F0FDF4",border:"1px solid #BBF7D0",borderRadius:20,padding:16,display:"flex",gap:12,alignItems:"center"}}>
+            <div style={{background:"#F0FDF4",border:"1px solid #BBF7D0",borderRadius:20,padding:16,display:"flex",gap:12,alignItems:"flex-start"}}>
               <span style={{fontSize:24}}>✅</span>
               <div>
-                <p style={{fontWeight:700,color:"#166534",margin:0}}>Portfolio Ready!</p>
-                <p style={{fontSize:12,color:"#15803D",margin:0}}>Generated from your real documents</p>
+                <p style={{fontWeight:700,color:"#166534",margin:0}}>Portfolio Ready</p>
+                <p style={{fontSize:12,color:"#15803D",margin:"2px 0 0",lineHeight:1.5}}>
+                  {totalItems} item{totalItems===1?"":"s"} from {result.sourceDocumentCount} verified document{result.sourceDocumentCount===1?"":"s"}.
+                  {result.ai.used
+                    ? ` AI wrote the descriptions${result.ai.rejected ? `; ${result.ai.rejected} line${result.ai.rejected===1?"":"s"} rejected as unsupported and replaced with your own wording` : ""}.`
+                    : " Descriptions use your documents' own wording."}
+                </p>
               </div>
             </div>
-            <div style={{display:"flex",gap:10}}>
-              <button onClick={async()=>{
-                const h = await getAuthHeader();
-                const token = h.Authorization ? h.Authorization.split(" ")[1] : "";
-                window.open(`/api/portfolio${token ? `?token=${token}` : ""}`,"_blank");
-              }} className="btn btn-primary" style={{flex:1,height:48,fontSize:13}}>Preview →</button>
-              <button onClick={async()=>{
-                const html=await fetch("/api/portfolio", { headers: await getAuthHeader() }).then(r=>r.text());
-                const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([html],{type:"text/html"})); a.download="portfolio.html"; a.click();
-              }} className="btn btn-secondary" style={{flex:1,height:48,fontSize:13}}>Download HTML</button>
+
+            {/* What was actually included */}
+            <div className="card" style={{padding:14}}>
+              <p style={{fontSize:10,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,margin:"0 0 8px"}}>Included</p>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                {Object.entries(result.counts)
+                  .filter(([,n])=>n>0)
+                  .map(([k,n])=>(
+                    <span key={k} className="tag" style={{fontSize:10,textTransform:"capitalize"}}>{k}: {n}</span>
+                  ))}
+              </div>
             </div>
+
+            <div style={{display:"flex",gap:10}}>
+              <button onClick={preview} className="btn btn-primary" style={{flex:1,height:48,fontSize:13}}>Preview →</button>
+              <button onClick={download} className="btn btn-secondary" style={{flex:1,height:48,fontSize:13}}>Download HTML</button>
+            </div>
+            <button onClick={build} style={{background:"none",border:"none",color:"#9A9A9E",fontSize:12,cursor:"pointer",padding:8}}>
+              Regenerate with current sections
+            </button>
           </div>
         )}
       </div>

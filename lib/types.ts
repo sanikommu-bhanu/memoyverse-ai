@@ -38,6 +38,12 @@ export interface ChatMsg {
   role: "user" | "assistant";
   content: string;
   sources?: { id: string; title: string; score: number }[];
+  /**
+   * Whether every claim in the answer was traced back to the user's documents.
+   * Recorded per message so an unverified answer stays identifiable in the
+   * history, not just at the moment it was generated.
+   */
+  grounded?: boolean;
   at: string;
 }
 

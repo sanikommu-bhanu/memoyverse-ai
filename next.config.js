@@ -1,9 +1,13 @@
 /** @type {import('next').NextConfig} */
 module.exports = {
   experimental: {
+    // Native and filesystem-dependent packages must not be bundled. pdfkit in
+    // particular reads its standard-14 font metric files (.afm) from its own
+    // package directory at runtime; bundling it breaks those paths and PDF
+    // generation fails with a missing-font error only in production.
     serverComponentsExternalPackages: [
       "pdf-parse", "mammoth", "firebase-admin", "tesseract.js",
-      "sharp", "canvas", "pdfjs-dist", "puppeteer-core", "@sparticuz/chromium",
+      "sharp", "canvas", "pdfjs-dist", "pdfkit",
     ],
   },
   images: {

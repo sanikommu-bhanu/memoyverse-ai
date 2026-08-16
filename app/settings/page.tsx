@@ -11,6 +11,11 @@ function SettingsContent() {
   const [msg, setMsg] = useState("");
   const [clearing, setClearing] = useState(false);
   const [reembedding, setReembedding] = useState(false);
+  const [importing, setImporting] = useState("");
+  const [health, setHealth] = useState<any>(null);
+  const [embedStatus, setEmbedStatus] = useState<any>(null);
+  const [pending, setPending] = useState(0);
+  const [reprocessing, setReprocessing] = useState(false);
   const [fbStatus, setFbStatus] = useState(false);
   const [user, setUser] = useState<any>(null);
 
@@ -20,7 +25,12 @@ function SettingsContent() {
     if (auth) setUser(JSON.parse(auth));
     getAuthHeader().then(headers => {
       fetch("/api/profile", { headers }).then(r=>r.json()).then(d=>setTokens(d.tokens||{}));
+      // Real embedding coverage and reprocessing backlog, so the maintenance
+      // actions below can say what they would actually do.
+      fetch("/api/reembed", { headers }).then(r=>r.json()).then(setEmbedStatus).catch(()=>{});
+      fetch("/api/documents/reprocess", { headers }).then(r=>r.json()).then(d=>setPending(d.pending||0)).catch(()=>{});
     });
+    fetch("/api/health").then(r=>r.json()).then(setHealth).catch(()=>{});
     const connected = sp.get("connected");
     const error = sp.get("error");
     if (connected) { setMsg(`✅ ${connected} connected successfully!`); addNotification(`${connected} Connected`, `Your ${connected} account has been linked to MemoryVerse.`); }
@@ -35,15 +45,76 @@ function SettingsContent() {
 
   const connect = (p: string) => { window.location.href = `/api/auth/${p}`; };
 
+  /**
+   * Runs a connector import.
+   *
+   * Drive, OneDrive and GitHub stream newline-delimited progress because they
+   * download and analyze real file contents, which takes long enough that a
+   * silent request looks broken. LinkedIn answers with plain JSON — its scope
+   * returns three fields and there is nothing to stream.
+   */
   const importFrom = async (ep: string, label: string) => {
-    setMsg(""); 
+    setMsg(`⏳ Importing from ${label}…`);
+    setImporting(ep);
     try {
-      const r = await fetch(`/api/connect/${ep}`, { method:"POST", headers: await getAuthHeader() });
-      const d = await r.json();
-      if (d.ok) { setMsg(`✅ Imported ${d.count||"your"} ${label} data!`); }
-      else if (d.error?.includes("not connected")) router.push("/settings#accounts");
-      else setMsg(`❌ ${d.error}`);
-    } catch { setMsg(`❌ Import failed. Is the account connected?`); }
+      const res = await fetch(`/api/connect/${ep}`, { method: "POST", headers: await getAuthHeader() });
+
+      if (!res.headers.get("Content-Type")?.includes("ndjson")) {
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setMsg(res.status === 401 ? `❌ ${label} is not connected. Connect it above first.` : `❌ ${d.error || "Import failed."}`);
+          return;
+        }
+        setMsg(`✅ ${d.message || `${label} imported.`}`);
+        return;
+      }
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let done = 0;
+      let total = 0;
+      let imported = 0;
+      let skipped = 0;
+
+      const handle = (evt: any) => {
+        if (evt.type === "start") {
+          total = evt.total ?? 0;
+          skipped = evt.skipped?.length ?? 0;
+          setMsg(`⏳ ${label}: processing ${total} item${total === 1 ? "" : "s"}…`);
+        } else if (evt.type === "stage" && evt.stage === "completed") {
+          done++;
+          setMsg(`⏳ ${label}: ${done} of ${total} processed…`);
+        } else if (evt.type === "complete") {
+          imported = evt.count ?? done;
+          skipped = evt.skipped?.length ?? skipped;
+        } else if (evt.type === "fatal") {
+          throw new Error(evt.error);
+        }
+      };
+
+      while (true) {
+        const { done: finished, value } = await reader.read();
+        if (finished) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line) { try { handle(JSON.parse(line)); } catch { /* partial line */ } }
+        }
+      }
+
+      setMsg(
+        imported > 0
+          ? `✅ Imported ${imported} item${imported === 1 ? "" : "s"} from ${label}${skipped ? ` (${skipped} skipped)` : ""}.`
+          : `✅ ${label}: nothing new to import${skipped ? ` (${skipped} skipped)` : ""}.`,
+      );
+    } catch (e: any) {
+      setMsg(`❌ ${label} import failed: ${e?.message || "unknown error"}`);
+    } finally {
+      setImporting("");
+    }
   };
 
   const handleSignOut = async () => {
@@ -85,11 +156,66 @@ function SettingsContent() {
     }
   };
 
+  /**
+   * Reprocesses documents that have text but no structured knowledge — those
+   * carried over from the previous version, and anything that failed after
+   * extraction. Also runs the legacy migration on the way in.
+   */
+  const reprocessPending = async () => {
+    setReprocessing(true);
+    setMsg("⏳ Reprocessing documents…");
+    try {
+      const headers: any = { "Content-Type": "application/json", ...(await getAuthHeader()) };
+      const res = await fetch("/api/documents/reprocess", { method: "POST", headers, body: "{}" });
+
+      if (!res.headers.get("Content-Type")?.includes("ndjson")) {
+        const d = await res.json().catch(() => ({}));
+        setMsg(res.ok ? `✅ ${d.message || "Nothing needed reprocessing."}` : `❌ ${d.error || "Reprocessing failed."}`);
+        return;
+      }
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let succeeded = 0;
+      let failed = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const evt = JSON.parse(line);
+            if (evt.type === "complete") { succeeded = evt.succeeded ?? 0; failed = evt.failed ?? 0; }
+            else if (evt.type === "stage" && evt.stage === "completed") {
+              setMsg(`⏳ Reprocessed ${++succeeded}…`);
+            }
+          } catch { /* partial line */ }
+        }
+      }
+
+      setMsg(`✅ Reprocessed ${succeeded} document${succeeded===1?"":"s"}${failed?`, ${failed} failed`:""}.`);
+      const headers2 = await getAuthHeader();
+      fetch("/api/documents/reprocess", { headers: headers2 }).then(r=>r.json()).then(d=>setPending(d.pending||0)).catch(()=>{});
+    } catch (e: any) {
+      setMsg(`❌ Reprocessing failed: ${e?.message || "unknown error"}`);
+    } finally {
+      setReprocessing(false);
+    }
+  };
+
   const PROVIDERS = [
-    { k:"github", ep:"github", l:"GitHub", e:"🐙", desc:"Import repos as projects" },
-    { k:"google", ep:"drive", l:"Google Drive", e:"🟢", desc:"Import Drive files" },
-    { k:"linkedin", ep:"linkedin", l:"LinkedIn", e:"💼", desc:"Import profile & experience" },
-    { k:"microsoft", ep:"onedrive", l:"OneDrive", e:"🔵", desc:"Import OneDrive files" },
+    { k:"github", ep:"github", l:"GitHub", e:"🐙", desc:"Import repositories, languages and READMEs as projects" },
+    { k:"google", ep:"drive", l:"Google Drive", e:"🟢", desc:"Read and analyze your Drive documents" },
+    // LinkedIn's public OAuth scope returns only name, email and picture —
+    // stated here so the label does not promise an import it cannot perform.
+    { k:"linkedin", ep:"linkedin", l:"LinkedIn", e:"💼", desc:"Name and email only (LinkedIn API limit)" },
+    { k:"microsoft", ep:"onedrive", l:"OneDrive", e:"🔵", desc:"Read and analyze your OneDrive documents" },
   ];
 
   return (
@@ -121,12 +247,23 @@ function SettingsContent() {
         {/* Firebase Status */}
         <p style={{fontSize:10,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,margin:"0 0 8px"}}>AI Configuration</p>
         <div style={{background:"#fff",border:"1px solid #EAEAEA",borderRadius:20,overflow:"hidden",marginBottom:24}}>
+          {/* Live status from /api/health, which actually calls the provider —
+              the previous version rendered a placeholder that read "Check .env"
+              regardless of whether the key worked. */}
           {[
             { l:"Firebase Auth", v: fbStatus?"Connected":"Not configured", ok:fbStatus, icon:"🔐" },
-            { l:"Cohere API", v:process.env.NEXT_PUBLIC_COHERE_STATUS||"Check .env", ok:true, icon:"✦" },
-            { l:"Embedding Model", v:"embed-english-v3.0 (1024-dim)", ok:true, icon:"🧠" },
-            { l:"Vector Search", v:"Cosine Similarity", ok:true, icon:"🔍" },
-            { l:"Storage", v: fbStatus?"Firebase Storage":"Local /tmp", ok:true, icon:"💾" },
+            {
+              l:"AI provider",
+              v: health ? ({
+                ok:"Connected", key_invalid:"Invalid key", rate_limited:"Rate limited",
+                not_configured:"Not configured", network_error:"Unreachable",
+              } as Record<string,string>)[health.cohere] ?? health.cohere : "Checking…",
+              ok: health?.cohere === "ok",
+              icon:"✦",
+            },
+            { l:"Embedding model", v: health?.cohere==="ok" ? "embed-english-v3.0 (1024-dim)" : "Local fallback", ok: health?.cohere==="ok", icon:"🧠" },
+            { l:"Search chunks", v: embedStatus ? `${embedStatus.total - embedStatus.stale}/${embedStatus.total} current` : "Checking…", ok: !embedStatus?.stale, icon:"🔍" },
+            { l:"Storage", v: fbStatus?"Firebase Storage":"Local temp directory", ok:true, icon:"💾" },
           ].map((r,i,arr)=>(
             <div key={r.l} style={{display:"flex",alignItems:"center",gap:14,padding:"14px 18px",borderBottom:i<arr.length-1?"1px solid #F5F5F7":"none"}}>
               <span style={{fontSize:18,width:22,textAlign:"center"}}>{r.icon}</span>
@@ -149,7 +286,10 @@ function SettingsContent() {
               {tokens[p.k] ? (
                 <div style={{display:"flex",gap:6,flexShrink:0}}>
                   <span style={{fontSize:11,fontWeight:700,padding:"4px 10px",borderRadius:999,background:"#DCFCE7",color:"#166534"}}>✓</span>
-                  <button onClick={()=>importFrom(p.ep,p.l)} style={{fontSize:11,fontWeight:600,padding:"4px 10px",borderRadius:999,background:"#111",color:"#fff",border:"none",cursor:"pointer"}}>Import</button>
+                  <button onClick={()=>importFrom(p.ep,p.l)} disabled={Boolean(importing)}
+                    style={{fontSize:11,fontWeight:600,padding:"4px 10px",borderRadius:999,background:"#111",color:"#fff",border:"none",cursor:importing?"default":"pointer",opacity:importing?0.6:1}}>
+                    {importing===p.ep ? "Importing…" : "Import"}
+                  </button>
                 </div>
               ) : (
                 <button onClick={()=>connect(p.k==="google"?"google":p.k==="microsoft"?"microsoft":p.k)} style={{fontSize:11,fontWeight:600,padding:"6px 14px",borderRadius:999,background:"#F5F5F7",color:"#111",border:"1px solid #EAEAEA",cursor:"pointer",flexShrink:0}}>Connect</button>
@@ -164,8 +304,22 @@ function SettingsContent() {
           {[
             { l:"Notifications", e:"🔔", action:()=>router.push("/notifications") },
             { l:"Export My Data", e:"📤", action:async()=>{ const d=await fetch("/api/documents", { headers: await getAuthHeader() }).then(r=>r.json()); const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:"application/json"})); a.download="memoryverse_export.json"; a.click(); } },
-            { l:reembedding?"Re-embedding...":"Re-embed documents", e:"🔄", action:reembedDocs },
-            { l:"Privacy Policy", e:"🔒", action:()=>{} },
+            {
+              l: reembedding
+                ? "Re-embedding…"
+                : embedStatus?.stale
+                  ? `Re-embed ${embedStatus.stale} stale chunk${embedStatus.stale===1?"":"s"}`
+                  : "Re-embed documents",
+              e:"🔄", action:reembedDocs,
+            },
+            {
+              l: reprocessing
+                ? "Reprocessing…"
+                : pending
+                  ? `Reprocess ${pending} pending document${pending===1?"":"s"}`
+                  : "Reprocess documents",
+              e:"♻️", action:reprocessPending,
+            },
           ].map((r,i,arr)=>(
             <div key={r.l} onClick={r.action} style={{display:"flex",alignItems:"center",gap:14,padding:"15px 18px",borderBottom:i<arr.length-1?"1px solid #F5F5F7":"none",cursor:"pointer"}}>
               <span style={{fontSize:18,width:22,textAlign:"center"}}>{r.e}</span>
@@ -191,7 +345,7 @@ function SettingsContent() {
         </div>
 
         <div style={{textAlign:"center",paddingBottom:4}}>
-          <p style={{fontSize:11,color:"#9A9A9E",margin:0}}>MemoryVerse AI v2.0 · Wooble Hackathon '26</p>
+          <p style={{fontSize:11,color:"#9A9A9E",margin:0}}>MemoryVerse AI v2.0 · Wooble Hackathon &rsquo;26</p>
           <p style={{fontSize:10,color:"#C5C5C7",margin:"4px 0 0"}}>Cohere · embed-english-v3.0 · Cosine Vector Search · RAG · Firebase</p>
         </div>
       </div>

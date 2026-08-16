@@ -61,8 +61,10 @@ export default function Insights() {
           <Ring p={ins.readiness} size={96} sw={9}/>
           <div style={{flex:1}}>
             <p style={{fontSize:10,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,margin:0}}>Job Readiness</p>
+            {/* The role is the best match from the user's own skills, not a
+                fixed label — see matchRoles() in lib/insights.ts. */}
             <p style={{fontSize:16,fontWeight:700,color:"#111",margin:"6px 0 6px",lineHeight:1.3}}>
-              You're {ins.readiness}% ready for <span style={{borderBottom:"2px solid #111"}}>AI Engineer</span> roles.
+              You&apos;re {ins.readiness}% ready for <span style={{borderBottom:"2px solid #111"}}>{ins.targetRole}</span> roles.
             </p>
             <p style={{fontSize:12,color:"#6B6B6F",margin:0}}>
               {ins.missingSkills[0]?`Next: ${ins.missingSkills[0]}`:"All core areas covered!"}

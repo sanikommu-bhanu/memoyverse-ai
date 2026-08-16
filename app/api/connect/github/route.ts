@@ -1,52 +1,126 @@
+/**
+ * GitHub import endpoint.
+ *
+ * Runs imported repositories through the same pipeline as an uploaded PDF, so
+ * a repository produces real Project, Technology and Skill entities with
+ * provenance pointing at the repository, and becomes searchable through the
+ * same chunk index.
+ */
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/store";
-import { githubFetch } from "@/lib/oauth";
-import { analyzeDoc } from "@/lib/analyze";
-import { MemDoc } from "@/lib/types";
-import { addDoc } from "@/lib/hybridStore";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
-import { toClientDoc } from "@/lib/sanitize";
+import { ingestMany, type IngestInput, type PipelineEvent } from "@/lib/knowledge/pipeline";
+import { planGithubImport, profileToText } from "@/lib/connectors/github";
+import { toClientDocument } from "@/lib/knowledge/present";
+
+export const maxDuration = 300;
 
 export async function POST(req: NextRequest) {
-  const uidOrError = await resolveUidLimited(req, "connect_github", 10, 10 * 60_000);
+  const uidOrError = await resolveUidLimited(req, "connect_github", 6, 10 * 60_000);
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
+
   const token = db.getTokens().github;
-  if (!token) return NextResponse.json({ error: "GitHub not connected" }, { status: 401 });
-  try {
-    const repos = await githubFetch("/user/repos?per_page=30&sort=updated", token);
-    const imported: MemDoc[] = [];
-    for (const r of repos.slice(0, 10)) {
-      const rawText = `GitHub Repository: ${r.full_name}
-Description: ${r.description || "No description"}
-Language: ${r.language || "Unknown"}
-Stars: ${r.stargazers_count} | Forks: ${r.forks_count}
-Topics: ${(r.topics || []).join(", ")}
-URL: ${r.html_url}
-Created: ${r.created_at?.slice(0, 4)}
-Last updated: ${r.updated_at?.slice(0, 4)}`;
-      const analysis = await analyzeDoc(rawText, `${r.name}.github`);
-      const doc: MemDoc = {
-        id: `gh_${r.id}`, title: r.full_name || r.name,
-        cat: "Projects", fileName: `${r.name} (GitHub)`,
-        mime: "text/plain", rawText,
-        summary: r.description || `GitHub project: ${r.name}`,
-        entities: { ...analysis.entities, tech: r.language ? [r.language, ...analysis.entities.tech] : analysis.entities.tech },
-        year: r.created_at?.slice(0, 4) || String(new Date().getFullYear()),
-        confidence: 90, embedding: analysis.embedding,
-        embeddingSource: analysis.embeddingSource, embeddingDim: analysis.embeddingDim,
-        chunks: analysis.chunks,
-        uploadedAt: new Date().toISOString(), source: "github",
-      };
-      await addDoc(doc, uid);
-      imported.push(doc);
-    }
-    if (imported.length > 0) {
-      await notifyUser(uid, "GitHub Imported", `${imported.length} repositories were imported as projects.`, "upload").catch(() => {});
-    }
-    return NextResponse.json({ ok: true, count: imported.length, docs: imported.map(toClientDoc) });
-  } catch (e: any) {
-    return NextResponse.json({ error: e?.message }, { status: 500 });
+  if (!token) {
+    return NextResponse.json({ error: "GitHub not connected" }, { status: 401 });
   }
+
+  let plan: Awaited<ReturnType<typeof planGithubImport>>;
+  try {
+    plan = await planGithubImport(token);
+  } catch (e: unknown) {
+    const message = e instanceof Error ? e.message : String(e);
+    // A 401 here means the stored token has been revoked or expired.
+    const status = /401|403/.test(message) ? 401 : 502;
+    return NextResponse.json(
+      {
+        error:
+          status === 401
+            ? "Your GitHub connection is no longer valid. Reconnect GitHub in Settings."
+            : `Could not reach GitHub: ${message}`,
+      },
+      { status },
+    );
+  }
+
+  const inputs: IngestInput[] = plan.documents.map((repo) => ({
+    docId: repo.id,
+    fileName: `${repo.name} (GitHub)`,
+    mime: "text/markdown",
+    sourceType: "github",
+    sourceUrl: repo.url,
+    getText: async () => repo.text,
+  }));
+
+  if (plan.profile) {
+    const profile = plan.profile;
+    inputs.push({
+      docId: `gh_profile_${profile.login}`,
+      fileName: `${profile.login} (GitHub profile)`,
+      mime: "text/plain",
+      sourceType: "github",
+      sourceUrl: profile.htmlUrl,
+      getText: async () => profileToText(profile),
+    });
+  }
+
+  if (!inputs.length) {
+    return NextResponse.json({
+      ok: true,
+      count: 0,
+      skipped: plan.skipped,
+      message:
+        "No importable repositories were found. Repositories that are forks, archived, empty, or have no description or README are skipped.",
+    });
+  }
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (obj: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+        } catch {
+          /* client disconnected — processing continues */
+        }
+      };
+
+      send({ type: "start", total: inputs.length, skipped: plan.skipped });
+
+      try {
+        const results = await ingestMany(uid, inputs, (e: PipelineEvent) => send(e));
+        const completed = results.filter((r) => r.doc.stage === "completed");
+
+        if (completed.length) {
+          await notifyUser(
+            uid,
+            "GitHub imported",
+            `${completed.length} repositor${completed.length === 1 ? "y was" : "ies were"} analyzed and added to your knowledge base.`,
+            "upload",
+          ).catch(() => {});
+        }
+
+        send({
+          type: "complete",
+          count: completed.length,
+          failed: results.length - completed.length,
+          skipped: plan.skipped,
+          documents: results.map((r) => toClientDocument(r.doc)),
+        });
+      } catch (e: unknown) {
+        send({ type: "fatal", error: e instanceof Error ? e.message : String(e) });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }
