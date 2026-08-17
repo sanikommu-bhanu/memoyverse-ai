@@ -364,6 +364,25 @@ export interface KnowledgeDocument {
   /** How many times processing has been attempted. */
   attempts: number;
 
+  // ─── Background processing ────────────────────────────────────────────────
+  // A document that is not yet completed or failed *is* the job record. There
+  // is no separate queue collection, so the queue can never disagree with the
+  // document about what still needs doing.
+
+  /** Set when the document is waiting for a worker rather than being processed. */
+  queuedAt?: string;
+  /**
+   * Exclusive claim on this document, as an ISO timestamp. A worker may only
+   * process a document whose lease is absent or expired, which is what stops
+   * two concurrent invocations analyzing the same file twice. An expired lease
+   * means the worker died mid-flight, so the document becomes claimable again.
+   */
+  leaseUntil?: string;
+  /** Identifies the holder of the current lease, for diagnostics. */
+  leaseOwner?: string;
+  /** Earliest time a retry may be claimed, for exponential backoff. */
+  nextAttemptAt?: string;
+
   // Derived counts, so list views don't need to read entities
   entityCount: number;
   chunkCount: number;

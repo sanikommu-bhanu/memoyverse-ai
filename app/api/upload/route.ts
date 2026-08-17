@@ -21,7 +21,12 @@ import { extractText } from "@/lib/extract";
 import { adminStorage, isAdminConfigured } from "@/lib/firebaseAdmin";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
-import { ingestMany, type IngestInput, type PipelineEvent } from "@/lib/knowledge/pipeline";
+import {
+  createQueuedDocument,
+  ingestMany,
+  type IngestInput,
+  type PipelineEvent,
+} from "@/lib/knowledge/pipeline";
 import { listDocuments } from "@/lib/knowledge/store";
 import { toClientDocument } from "@/lib/knowledge/present";
 
@@ -153,6 +158,50 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // ─── Fast path: store, queue, answer ───────────────────────────────────────
+  //
+  // Analysis is one model call that measured 14–137 seconds per document, and
+  // no amount of local tuning changes that — so the upload must not wait for
+  // it. Once the bytes are in Storage the document can be rebuilt from source
+  // by any later invocation, which is exactly what makes it safe to answer now
+  // and process afterwards.
+  //
+  // This requires Storage: a queued document is processed by a *different*
+  // invocation, and the temp file this request wrote is gone by then. Without
+  // Storage the only honest option is to process synchronously, below.
+  const canProcessLater = prepared.every((p) => Boolean(p.fileUrl));
+
+  if (canProcessLater) {
+    const documents = [];
+    for (const p of prepared) {
+      const doc = await createQueuedDocument(uid, {
+        fileName: p.file.name,
+        mime: p.file.type || "application/octet-stream",
+        sourceType: "upload",
+        contentHash: p.contentHash,
+        fileUrl: p.fileUrl as string,
+      });
+      documents.push(toClientDocument(doc));
+      try {
+        fs.unlinkSync(p.tmpPath);
+      } catch {
+        /* already removed */
+      }
+    }
+
+    return NextResponse.json({
+      ok: true,
+      queued: true,
+      documents,
+      rejected,
+      duplicates,
+      // The client calls this to start processing immediately rather than
+      // waiting for the cron sweep.
+      drainUrl: "/api/jobs/drain",
+    });
+  }
+
+  // ─── Fallback: no Storage, so process in this request ──────────────────────
   const inputs: IngestInput[] = prepared.map((p) => ({
     fileName: p.file.name,
     mime: p.file.type || "application/octet-stream",

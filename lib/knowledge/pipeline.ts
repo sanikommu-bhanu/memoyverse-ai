@@ -172,6 +172,63 @@ function newDocId(): string {
   return `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** The initial record, before any stage has run. */
+function blankDocument(
+  docId: string,
+  input: Omit<IngestInput, "getText">,
+  existing: KnowledgeDocument | null,
+): KnowledgeDocument {
+  return {
+    id: docId,
+    title: input.fileName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim() || "Untitled",
+    kind: "other",
+    fileName: input.fileName,
+    mime: input.mime,
+    rawText: "",
+    rawTextLength: 0,
+    summary: "",
+    sourceType: input.sourceType,
+    ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
+    ...(input.fileUrl ? { fileUrl: input.fileUrl } : {}),
+    ...(input.contentHash ? { contentHash: input.contentHash } : {}),
+    stage: "uploaded",
+    stageMessage: STAGE_MESSAGES.uploaded,
+    stageHistory: [],
+    flags: { textExtracted: false, structured: false, embedded: false, indexed: false },
+    attempts: (existing?.attempts ?? 0) + 1,
+    entityCount: 0,
+    chunkCount: 0,
+    entityIds: [],
+    year: String(new Date().getFullYear()),
+    confidence: 0,
+    uploadedAt: existing?.uploadedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Persists a document without processing it, so the upload request can answer
+ * as soon as the bytes are safe.
+ *
+ * `attempts` is left at zero: the record exists but nothing has been tried yet,
+ * and counting the enqueue as an attempt would spend a third of the retry
+ * budget before any work happened.
+ */
+export async function createQueuedDocument(
+  uid: string,
+  input: Omit<IngestInput, "getText">,
+): Promise<KnowledgeDocument> {
+  const docId = input.docId ?? newDocId();
+  const existing = await getDocument(uid, docId);
+  const doc: KnowledgeDocument = {
+    ...blankDocument(docId, input, existing),
+    attempts: 0,
+    stageMessage: "Queued for analysis",
+    queuedAt: new Date().toISOString(),
+  };
+  await putDocument(uid, doc);
+  return doc;
+}
+
 // ─── Ingestion ───────────────────────────────────────────────────────────────
 
 /**

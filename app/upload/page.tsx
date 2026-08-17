@@ -117,6 +117,76 @@ export default function Upload() {
     }
   };
 
+  /**
+   * Follows a queued upload to completion.
+   *
+   * The files are already stored server-side by the time this runs, so nothing
+   * here is load-bearing for durability — closing the tab loses the progress
+   * display, not the work; the cron sweep finishes it. The drain call is what
+   * starts processing immediately instead of waiting for that sweep, and it is
+   * deliberately not awaited: it returns only when the whole batch is done,
+   * while the poll below is what keeps the screen honest in the meantime.
+   */
+  const watchQueue = async (total: number) => {
+    const headers = await getAuthHeader();
+
+    fetch("/api/jobs/drain", { method: "POST", headers }).catch(() => {
+      /* the cron sweep is the fallback; the poll reports the real state */
+    });
+
+    const started = Date.now();
+    const TIMEOUT_MS = 15 * 60_000;
+    let lastCompleted = 0;
+
+    while (Date.now() - started < TIMEOUT_MS) {
+      await new Promise((r) => setTimeout(r, 2000));
+
+      const docs = await fetch("/api/documents", { headers: await getAuthHeader() })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (!docs?.documents) continue;
+
+      // Only the documents from this upload — the newest `total` records.
+      const recent = docs.documents.slice(0, total);
+      const done = recent.filter((d: any) => d.stage === "completed");
+      const failed = recent.filter((d: any) => d.stage === "failed");
+      const active = recent.find((d: any) => d.stage !== "completed" && d.stage !== "failed");
+
+      lastCompleted = done.length;
+      setProgress({
+        // Stage progress within the active document, added to the documents
+        // already finished — the same arithmetic the streaming path used.
+        prog: Math.round(((done.length + failed.length) / Math.max(total, 1)) * 100),
+        step: STAGE_INDEX[active?.stage ?? "completed"] ?? 0,
+        current: Math.min(done.length + failed.length + 1, total),
+        total,
+        label: active?.stageMessage || active?.stage || "Finishing up",
+      });
+
+      if (done.length + failed.length >= total) {
+        setProc(false);
+        if (!done.length) {
+          setErr(failed[0]?.error || "None of the files could be processed.");
+          return;
+        }
+        if (failed.length) {
+          setNotice(`${done.length} of ${total} analyzed. ${failed.length} failed and will be retried.`);
+        }
+        router.push(done.length === 1 ? `/document/${done[0].id}` : "/journey");
+        return;
+      }
+    }
+
+    // Still running after the timeout. The work continues server-side, so the
+    // honest thing is to say so rather than to report a failure.
+    setProc(false);
+    setNotice(
+      lastCompleted > 0
+        ? `${lastCompleted} of ${total} analyzed so far. The rest is still processing — check your library shortly.`
+        : "Your files are stored and still processing. Check your library shortly.",
+    );
+  };
+
   const runUpload = async (files: File[]) => {
     setProc(true);
     setErr("");
@@ -130,12 +200,17 @@ export default function Upload() {
       const headers = await getAuthHeader();
       const res = await fetch("/api/upload", { method: "POST", headers, body: fd });
 
-      // Validation failures answer with JSON rather than a stream.
+      // Validation failures — and the queued fast path — answer with JSON
+      // rather than a stream.
       if (!res.ok || !res.headers.get("Content-Type")?.includes("ndjson")) {
         const data = await res.json().catch(() => ({}));
         if (data.duplicate) {
           setProc(false);
           setNotice("You have already uploaded that file.");
+          return;
+        }
+        if (res.ok && data.queued) {
+          await watchQueue(data.documents?.length ?? files.length);
           return;
         }
         throw new Error(data.error || "Upload failed");
