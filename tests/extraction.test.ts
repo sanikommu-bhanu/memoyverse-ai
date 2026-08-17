@@ -46,7 +46,7 @@ describe("schema validation", () => {
     expect(outcome.errors).toMatch(/evidence/);
   });
 
-  it("rejects a date it cannot parse rather than storing it", () => {
+  it("drops a date it cannot parse rather than storing it", () => {
     const outcome = validateExtraction({
       ...MINIMAL,
       certifications: [{
@@ -54,8 +54,48 @@ describe("schema validation", () => {
         evidence: "Some Cert issued", confidence: 80,
       }],
     });
-    expect(outcome.ok).toBe(false);
-    expect(outcome.errors).toMatch(/Date must be/);
+    // The guarantee is that an unreadable date is never stored — not that it
+    // takes the rest of the document down with it. The certification itself is
+    // real and evidenced, so it is kept with no date.
+    expect(outcome.ok).toBe(true);
+    expect(outcome.data!.certifications[0].issueDate).toBeUndefined();
+    expect(outcome.data!.certifications[0].name).toBe("Some Cert");
+  });
+
+  it("keeps the document when an optional date is stated as absent", () => {
+    // The regression this exists for: a certificate that never expires made the
+    // model write "N/A" into expiryDate, which invalidated the whole extraction
+    // and cost the document every skill and project in it.
+    for (const expiryDate of ["N/A", "None", "Does not expire", "Lifetime", "—"]) {
+      const outcome = validateExtraction({
+        ...MINIMAL,
+        skills: [{ name: "Python", kind: "technical", evidence: "used Python", confidence: 80 }],
+        certifications: [{
+          name: "Some Cert", issueDate: "2024-03", expiryDate,
+          evidence: "Some Cert issued", confidence: 80,
+        }],
+      });
+      expect(outcome.ok, `${expiryDate} should not invalidate the extraction`).toBe(true);
+      expect(outcome.data!.certifications[0].expiryDate).toBeUndefined();
+      expect(outcome.data!.skills).toHaveLength(1);
+    }
+  });
+
+  it("normalizes the human date formats documents actually use", () => {
+    const cases: [string, string][] = [
+      ["12 March 2024", "2024-03-12"],
+      ["May 2024", "2024-05"],
+      ["March 12, 2024", "2024-03-12"],
+      ["Issued 2023", "2023"],
+    ];
+    for (const [input, expected] of cases) {
+      const outcome = validateExtraction({
+        ...MINIMAL,
+        certifications: [{ name: "C", issueDate: input, evidence: "C issued", confidence: 80 }],
+      });
+      expect(outcome.ok, `${input} should parse`).toBe(true);
+      expect(outcome.data!.certifications[0].issueDate, input).toBe(expected);
+    }
   });
 
   it("accepts every date format real documents use", () => {

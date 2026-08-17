@@ -13,7 +13,7 @@
  * look richer than it is while contributing nothing but a name.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/store";
+import { getAccessToken } from "@/lib/connections";
 import { linkedinFetch } from "@/lib/oauth";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
 
-  const token = db.getTokens().linkedin;
+  const token = await getAccessToken(uid, "linkedin");
   if (!token) return NextResponse.json({ error: "LinkedIn not connected" }, { status: 401 });
 
   try {

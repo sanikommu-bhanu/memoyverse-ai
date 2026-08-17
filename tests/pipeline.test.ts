@@ -175,6 +175,51 @@ describe("deduplication across documents", () => {
     expect(new Set([react, reactNative, java, js]).size).toBe(4);
   });
 
+  it("merges the same engagement described with different job titles", () => {
+    // A resume says "Intern"; the internship letter for the same three months
+    // says "Software Engineering Intern". One job, so one entry — otherwise the
+    // resume lists the same internship twice.
+    const builder = new GraphBuilder();
+    const prov = (doc: string) =>
+      makeProvenance({ docId: doc, docTitle: doc, sourceType: "upload", confidence: 80, quote: "q" });
+
+    const fromResume = builder.upsert({
+      type: "experience", subtype: "internship", name: "Intern",
+      attributes: { organization: "Nexora Technologies Pvt Ltd", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov("resume"),
+    });
+    const fromLetter = builder.upsert({
+      type: "experience", subtype: "internship", name: "Software Engineering Intern",
+      attributes: { organization: "Nexora Technologies", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov("letter"),
+    });
+
+    expect(fromLetter).toBe(fromResume);
+    const entity = builder.getEntity(fromResume)!;
+    expect(entity.aliases).toContain("Intern");
+    expect(entity.aliases).toContain("Software Engineering Intern");
+    expect(entity.sources).toHaveLength(2);
+  });
+
+  it("keeps separate roles held at the same employer at different times", () => {
+    // A promotion is two real entries. Merging on employer alone would erase it.
+    const builder = new GraphBuilder();
+    const prov = makeProvenance({ docId: "d", docTitle: "d", sourceType: "upload", confidence: 80 });
+
+    const junior = builder.upsert({
+      type: "experience", name: "Junior Engineer",
+      attributes: { organization: "Acme Corp", dates: { start: "2021-01", end: "2022-06" } },
+      provenance: prov,
+    });
+    const senior = builder.upsert({
+      type: "experience", name: "Senior Engineer",
+      attributes: { organization: "Acme Corp", dates: { start: "2022-07", end: "2024-01" } },
+      provenance: prov,
+    });
+
+    expect(senior).not.toBe(junior);
+  });
+
   it("re-ingesting the same document does not inflate the evidence count", async () => {
     await ingest("resume.txt", RESUME, "fixed-id");
     const before = (await listEntities(UID)).find((e) => e.canonicalKey === "python");

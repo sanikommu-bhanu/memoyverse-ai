@@ -87,6 +87,8 @@ export default function Upload() {
   const [progress, setProgress] = useState<Progress>({ prog: 0, step: 0 });
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
+  const [urlOpen, setUrlOpen] = useState(false);
+  const [urlValue, setUrlValue] = useState("");
 
   /**
    * Reads the server's newline-delimited JSON progress stream, invoking
@@ -224,21 +226,34 @@ export default function Upload() {
     onFiles(e.dataTransfer.files);
   }, []);
 
-  /** Runs a connector import, which streams progress in the same NDJSON shape. */
-  const runConnector = async (endpoint: string, label: string) => {
+  /**
+   * Runs a connector import, which streams progress in the same NDJSON shape.
+   *
+   * `body` is used by the URL importer, which has to say *what* to import;
+   * the OAuth connectors take their target from the stored connection.
+   */
+  const runConnector = async (endpoint: string, label: string, body?: unknown) => {
     setProc(true);
     setErr("");
     setNotice("");
     setProgress({ prog: 0, step: 0 });
 
     try {
-      const res = await fetch(endpoint, { method: "POST", headers: await getAuthHeader() });
+      const headers = await getAuthHeader();
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: body ? { ...headers, "Content-Type": "application/json" } : headers,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
 
       if (!res.headers.get("Content-Type")?.includes("ndjson")) {
         const data = await res.json().catch(() => ({}));
         setProc(false);
         if (!res.ok) {
-          if (res.status === 401) {
+          // 401 means the provider is not connected yet — Settings is where
+          // that is fixed. A URL import has no connection to fix, so its
+          // errors (dead link, login wall) are shown in place instead.
+          if (res.status === 401 && !body) {
             router.push("/settings");
             return;
           }
@@ -287,9 +302,19 @@ export default function Upload() {
     }
   };
 
+  /** Imports a pasted link: a web page, a hosted PDF, or a GitHub repository. */
+  const runUrlImport = async () => {
+    const url = urlValue.trim();
+    if (!url) { setErr("Enter a URL to import."); return; }
+    setUrlOpen(false);
+    await runConnector("/api/connect/url", "Link", { url });
+    setUrlValue("");
+  };
+
   const handleSource = async (k: string) => {
     if (k === "files" || k === "gallery") { fileRef.current?.click(); return; }
     if (k === "camera") { camRef.current?.click(); return; }
+    if (k === "link") { setErr(""); setNotice(""); setUrlOpen(true); return; }
     if (k === "github") return runConnector("/api/connect/github", "GitHub");
     if (k === "drive") return runConnector("/api/connect/drive", "Google Drive");
     if (k === "onedrive") return runConnector("/api/connect/onedrive", "OneDrive");
@@ -341,6 +366,34 @@ export default function Upload() {
         <p style={{fontWeight:600,color:"#111",marginBottom:4}}>Drag &amp; drop files here</p>
         <p style={{fontSize:13,color:"#9A9A9E"}}>or tap to browse — you can select several at once</p>
       </div>
+
+      {/* Link / URL import */}
+      {urlOpen && (
+        <div style={{border:"1px solid #EAEAEA",borderRadius:20,padding:"16px 18px",marginBottom:20,background:"#fff"}}>
+          <p style={{fontSize:13,fontWeight:600,color:"#111",margin:"0 0 4px"}}>Import from a link</p>
+          <p style={{fontSize:11,color:"#9A9A9E",margin:"0 0 12px"}}>
+            A web page, a hosted PDF or Word file, or a public GitHub repository.
+          </p>
+          <div style={{display:"flex",gap:8}}>
+            <input
+              autoFocus
+              value={urlValue}
+              onChange={e=>setUrlValue(e.target.value)}
+              onKeyDown={e=>{ if (e.key==="Enter") runUrlImport(); if (e.key==="Escape") setUrlOpen(false); }}
+              placeholder="https://github.com/you/project"
+              style={{flex:1,minWidth:0,fontSize:13,padding:"10px 12px",borderRadius:12,border:"1px solid #EAEAEA",outline:"none",color:"#111"}}
+            />
+            <button onClick={runUrlImport}
+              style={{fontSize:12,fontWeight:600,padding:"10px 16px",borderRadius:12,background:"#111",color:"#fff",border:"none",cursor:"pointer",flexShrink:0}}>
+              Import
+            </button>
+            <button onClick={()=>{setUrlOpen(false);setUrlValue("");}}
+              style={{fontSize:12,fontWeight:600,padding:"10px 12px",borderRadius:12,background:"#F5F5F7",color:"#111",border:"1px solid #EAEAEA",cursor:"pointer",flexShrink:0}}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sources grid */}
       <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:12,marginBottom:24}}>

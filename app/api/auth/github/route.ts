@@ -1,6 +1,7 @@
-import { NextResponse } from "next/server";
-import { buildAuthUrl, OAUTH } from "@/lib/oauth";
-export async function GET() {
-  if (!OAUTH.github.clientId) return NextResponse.json({ error: "GITHUB_CLIENT_ID not set in .env", setup: true }, { status: 400 });
-  return NextResponse.redirect(buildAuthUrl("github"));
+import { NextRequest } from "next/server";
+import { startConnect } from "@/lib/oauthRoutes";
+
+/** Authenticated start of the github connection. See lib/oauthRoutes.ts. */
+export async function POST(req: NextRequest) {
+  return startConnect(req, "github");
 }

@@ -24,7 +24,7 @@ function SettingsContent() {
     const auth = localStorage.getItem("mv_auth");
     if (auth) setUser(JSON.parse(auth));
     getAuthHeader().then(headers => {
-      fetch("/api/profile", { headers }).then(r=>r.json()).then(d=>setTokens(d.tokens||{}));
+      fetch("/api/profile", { headers }).then(r=>r.json()).then(d=>setTokens(d.connections||{}));
       // Real embedding coverage and reprocessing backlog, so the maintenance
       // actions below can say what they would actually do.
       fetch("/api/reembed", { headers }).then(r=>r.json()).then(setEmbedStatus).catch(()=>{});
@@ -43,7 +43,45 @@ function SettingsContent() {
     localStorage.setItem("mv_notifications", JSON.stringify(list));
   };
 
-  const connect = (p: string) => { window.location.href = `/api/auth/${p}`; };
+  /**
+   * Starts an OAuth connection.
+   *
+   * The authorize URL is requested with the user's ID token attached, because
+   * the server signs the caller's uid into the OAuth `state` and the callback
+   * uses it to store the resulting token against the right account. Navigating
+   * straight to /api/auth/<p>, as this used to, sends no credentials at all —
+   * so the server could not tell who was connecting.
+   */
+  const connect = async (p: string) => {
+    setMsg(`⏳ Opening ${p}…`);
+    try {
+      const res = await fetch(`/api/auth/${p}`, { method: "POST", headers: await getAuthHeader() });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.url) {
+        setMsg(`❌ ${d.error || `Could not start the ${p} connection.`}`);
+        return;
+      }
+      window.location.href = d.url;
+    } catch (e: any) {
+      setMsg(`❌ ${e?.message || `Could not start the ${p} connection.`}`);
+    }
+  };
+
+  /** Removes the stored credential for one provider from this account. */
+  const disconnect = async (provider: string, label: string) => {
+    try {
+      const res = await fetch(`/api/connect/${provider}/disconnect`, {
+        method: "POST",
+        headers: await getAuthHeader(),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { setMsg(`❌ ${d.error || `Could not disconnect ${label}.`}`); return; }
+      setTokens((t: any) => { const next = { ...t }; delete next[provider]; return next; });
+      setMsg(`✅ ${label} disconnected.`);
+    } catch (e: any) {
+      setMsg(`❌ ${e?.message || `Could not disconnect ${label}.`}`);
+    }
+  };
 
   /**
    * Runs a connector import.
@@ -281,18 +319,28 @@ function SettingsContent() {
               <span style={{fontSize:20,width:22,textAlign:"center"}}>{p.e}</span>
               <div style={{flex:1,minWidth:0}}>
                 <p style={{fontSize:13,fontWeight:600,color:"#111",margin:0}}>{p.l}</p>
-                <p style={{fontSize:11,color:"#9A9A9E",margin:0}}>{p.desc}</p>
+                {/* The connected account is named, so the user can see *which*
+                    account is linked rather than a bare tick. */}
+                <p style={{fontSize:11,color:"#9A9A9E",margin:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                  {tokens[p.k]?.accountLabel ? `Connected as ${tokens[p.k].accountLabel}` : p.desc}
+                </p>
               </div>
               {tokens[p.k] ? (
                 <div style={{display:"flex",gap:6,flexShrink:0}}>
-                  <span style={{fontSize:11,fontWeight:700,padding:"4px 10px",borderRadius:999,background:"#DCFCE7",color:"#166534"}}>✓</span>
+                  {tokens[p.k].expired
+                    ? <span style={{fontSize:11,fontWeight:700,padding:"4px 10px",borderRadius:999,background:"#FEF3C7",color:"#92400E"}}>Expired</span>
+                    : <span style={{fontSize:11,fontWeight:700,padding:"4px 10px",borderRadius:999,background:"#DCFCE7",color:"#166534"}}>✓</span>}
                   <button onClick={()=>importFrom(p.ep,p.l)} disabled={Boolean(importing)}
                     style={{fontSize:11,fontWeight:600,padding:"4px 10px",borderRadius:999,background:"#111",color:"#fff",border:"none",cursor:importing?"default":"pointer",opacity:importing?0.6:1}}>
                     {importing===p.ep ? "Importing…" : "Import"}
                   </button>
+                  <button onClick={()=>disconnect(p.k,p.l)}
+                    style={{fontSize:11,fontWeight:600,padding:"4px 10px",borderRadius:999,background:"#F5F5F7",color:"#DC2626",border:"1px solid #EAEAEA",cursor:"pointer"}}>
+                    Disconnect
+                  </button>
                 </div>
               ) : (
-                <button onClick={()=>connect(p.k==="google"?"google":p.k==="microsoft"?"microsoft":p.k)} style={{fontSize:11,fontWeight:600,padding:"6px 14px",borderRadius:999,background:"#F5F5F7",color:"#111",border:"1px solid #EAEAEA",cursor:"pointer",flexShrink:0}}>Connect</button>
+                <button onClick={()=>connect(p.k)} style={{fontSize:11,fontWeight:600,padding:"6px 14px",borderRadius:999,background:"#F5F5F7",color:"#111",border:"1px solid #EAEAEA",cursor:"pointer",flexShrink:0}}>Connect</button>
               )}
             </div>
           ))}

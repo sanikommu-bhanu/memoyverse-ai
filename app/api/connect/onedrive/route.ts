@@ -7,7 +7,7 @@
  * standard pipeline.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/store";
+import { getAccessToken } from "@/lib/connections";
 import { msFetch } from "@/lib/oauth";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
@@ -36,7 +36,7 @@ export async function POST(req: NextRequest) {
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
 
-  const token = db.getTokens().microsoft;
+  const token = await getAccessToken(uid, "microsoft");
   if (!token) return NextResponse.json({ error: "OneDrive not connected" }, { status: 401 });
 
   let items: DriveItem[];

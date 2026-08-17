@@ -252,6 +252,34 @@ function selectLinks(kp: KnowledgeProfile): { label: string; url: string }[] {
     }));
 }
 
+/**
+ * The "Technical Skills" block.
+ *
+ * The knowledge model separates a `skill` ("Machine Learning") from a
+ * `technology` ("PostgreSQL", "React", "Docker"), which is the right
+ * distinction for a graph — but not for a resume, where a reader expects one
+ * block listing both. Taking only `skill` entities produced a two-item Skills
+ * section on a candidate whose documents named eight technologies, because
+ * every concrete tool had been classified as a technology and dropped.
+ *
+ * Both sets are merged and re-ranked together, deduplicated on the canonical
+ * key so "Python" from a resume and "Python Programming" from a certificate
+ * count once rather than twice.
+ */
+function selectTechnicalSkills(kp: KnowledgeProfile): string[] {
+  const seen = new Set<string>();
+  return [...kp.technicalSkills, ...kp.technologies]
+    .sort((a, b) => skillStrength(b, kp.relations) - skillStrength(a, kp.relations))
+    .filter((e) => {
+      const key = e.canonicalKey || e.name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, LIMITS.technicalSkills)
+    .map((e) => e.name);
+}
+
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 /**
@@ -283,9 +311,7 @@ export function buildResumeData(kp: KnowledgeProfile): ResumeData {
 
   const data: ResumeData = {
     contact,
-    technicalSkills: kp.technicalSkills
-      .slice(0, LIMITS.technicalSkills)
-      .map((s) => s.name),
+    technicalSkills: selectTechnicalSkills(kp),
     softSkills: kp.softSkills.slice(0, LIMITS.softSkills).map((s) => s.name),
     experience: entries(kp.experience, LIMITS.experience),
     internships: entries(kp.internships, LIMITS.internships),

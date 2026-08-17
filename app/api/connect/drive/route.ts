@@ -6,7 +6,7 @@
  * The Drive scope granted is `drive.readonly`, so this reads and never writes.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/store";
+import { getAccessToken } from "@/lib/connections";
 import { driveFetch } from "@/lib/oauth";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
 
-  const token = db.getTokens().google;
+  const token = await getAccessToken(uid, "google");
   if (!token) return NextResponse.json({ error: "Google Drive not connected" }, { status: 401 });
 
   let files: DriveFile[];

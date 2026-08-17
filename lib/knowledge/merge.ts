@@ -44,6 +44,9 @@ const SOURCE_PRIORITY: Record<SourceType, number> = {
   github: 3,
   drive: 2,
   onedrive: 2,
+  // An imported page is public material the user pointed at rather than a
+  // document they hold, so it loses to their own files but beats a bare name.
+  url: 2,
   linkedin: 1,
 };
 
@@ -101,6 +104,24 @@ function unionList(existing: string[] = [], incoming: string[] = []): string[] {
  * narrows a bare year to a year-month, is an improvement rather than a
  * conflict — so more precise values win without being flagged.
  */
+/**
+ * Whether two engagements ran at the same time.
+ *
+ * A range with a start but no end is treated as a point in time rather than an
+ * open interval — "2023" alone should not swallow every later role at the same
+ * employer. An explicitly ongoing range genuinely is open-ended.
+ */
+function datesOverlap(a?: DateRange, b?: DateRange): boolean {
+  if (!a?.start || !b?.start) return false;
+  const span = (d: DateRange): [number, number] => [
+    dateSortValue(d.start),
+    d.current ? Number.MAX_SAFE_INTEGER : dateSortValue(d.end ?? d.start),
+  ];
+  const [aStart, aEnd] = span(a);
+  const [bStart, bEnd] = span(b);
+  return aStart <= bEnd && bStart <= aEnd;
+}
+
 function mergeDates(existing?: DateRange, incoming?: DateRange): DateRange | undefined {
   if (!incoming) return existing;
   if (!existing) return incoming;
@@ -261,6 +282,39 @@ export class GraphBuilder {
   }
 
   /**
+   * Matches an engagement by where and when, not by what it was called.
+   *
+   * An experience entity is named by its job title, so title-based matching
+   * treated an internship letter saying "Software Engineering Intern" and a
+   * resume saying "Intern" as two different jobs at the same company over the
+   * same three months. The resume then listed the same internship twice, which
+   * is exactly the kind of thing a reader notices.
+   *
+   * Employer plus overlapping dates is the real identity. Requiring the overlap
+   * matters: someone promoted at the same company held two genuinely distinct
+   * roles, and those must stay separate. When this matches, the differing title
+   * flows into the normal attribute merge and is recorded as a conflict with
+   * both sources kept — which is what the conflict machinery is for.
+   */
+  private matchExperience(input: UpsertInput): Entity | undefined {
+    if (input.type !== "experience") return undefined;
+    const org = input.attributes?.organization;
+    const dates = input.attributes?.dates;
+    if (!org || !dates?.start) return undefined;
+
+    const orgKey = canonicalize("organization", org).key;
+    if (!orgKey) return undefined;
+
+    for (const candidate of this.candidatesOfType("experience")) {
+      const candidateOrg = candidate.attributes.organization;
+      if (!candidateOrg) continue;
+      if (canonicalize("organization", candidateOrg).key !== orgKey) continue;
+      if (datesOverlap(candidate.attributes.dates, dates)) return candidate;
+    }
+    return undefined;
+  }
+
+  /**
    * Creates or updates an entity and returns its id. Matching is delegated to
    * {@link findMatch}, so "Python Programming" resolves onto an existing
    * "Python" rather than creating a second entity.
@@ -272,7 +326,8 @@ export class GraphBuilder {
     const { key, display } = canonicalize(input.type, name);
     if (!key) return "";
 
-    const existing = findMatch(this.candidatesOfType(input.type), key, display);
+    const existing =
+      this.matchExperience(input) ?? findMatch(this.candidatesOfType(input.type), key, display);
     const now = new Date().toISOString();
 
     if (!existing) {

@@ -4,3 +4,5 @@ data/store.json
 .env
 .env.local
 *.log
+# Generated resumes/PDFs from the observation harnesses in harness/
+harness/out/

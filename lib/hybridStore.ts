@@ -107,9 +107,9 @@ export async function clearNotifications(userId = ANON): Promise<void> {
   localDB.clearNotifications();
 }
 
-// ─── OAuth tokens (always local — never store OAuth tokens in Firestore) ─────
-export function getTokens(): OAuthTokens { return localDB.getTokens(); }
-export function setToken(p: keyof OAuthTokens, t: string) { localDB.setToken(p, t); }
+// OAuth tokens deliberately do not live here. They are per-user credentials and
+// are stored per-user by lib/connections.ts; the accessors that used to sit at
+// this point returned one process-global token map to every caller.
 
 // ─── Wipe ────────────────────────────────────────────────────────────────────
 /**

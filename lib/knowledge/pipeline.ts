@@ -83,6 +83,55 @@ export interface IngestStats {
   conflicts: { entityId: string; attribute: string; resolvedTo: string; reason: string }[];
   /** Present when AI analysis was unavailable and the fallback ran. */
   aiError?: string;
+  /** Wall-clock ms per stage, and the total. Used to find real bottlenecks. */
+  timings?: Partial<Record<ProcessingStage, number>> & { totalMs: number };
+}
+
+/**
+ * Records how long each stage actually took.
+ *
+ * `StageRecord.ms` existed in the type but was never written, so there was no
+ * way to answer "which stage is slow" except by guessing. Every stage
+ * transition closes the previous stage's timing, and the totals travel back on
+ * IngestStats — which is what makes a claim about the bottleneck checkable
+ * rather than plausible.
+ */
+class StageTimer {
+  private startedAt = Date.now();
+  private current?: StageRecord;
+  readonly totals: Partial<Record<ProcessingStage, number>> = {};
+
+  constructor(private readonly history: StageRecord[]) {}
+
+  /** Closes the open stage and opens a new one. */
+  enter(stage: ProcessingStage): StageRecord {
+    this.close();
+    const record: StageRecord = { stage, at: new Date().toISOString() };
+    this.history.push(record);
+    this.current = record;
+    this.startedAt = Date.now();
+    return record;
+  }
+
+  /** Stamps the open stage's duration. Safe to call more than once. */
+  close(): void {
+    if (!this.current) return;
+    const ms = Date.now() - this.startedAt;
+    this.current.ms = ms;
+    this.totals[this.current.stage] = (this.totals[this.current.stage] ?? 0) + ms;
+    this.current = undefined;
+  }
+
+  /** "extracting 1240ms · analyzing 17800ms · …", for the server log. */
+  summary(): string {
+    return Object.entries(this.totals)
+      .map(([stage, ms]) => `${stage} ${ms}ms`)
+      .join(" · ");
+  }
+
+  totalMs(): number {
+    return Object.values(this.totals).reduce((a, b) => a + (b ?? 0), 0);
+  }
 }
 
 /** Fraction complete for each stage, so the UI's progress ring reflects reality. */
@@ -178,11 +227,13 @@ export async function ingestDocument(
     if (onEvent) await onEvent(event);
   };
 
+  const timer = new StageTimer(stageHistory);
+
   /** Persists the stage transition before the stage runs, then announces it. */
   const enterStage = async (stage: ProcessingStage) => {
     doc.stage = stage;
     doc.stageMessage = STAGE_MESSAGES[stage];
-    stageHistory.push({ stage, at: new Date().toISOString() });
+    timer.enter(stage);
     await patchDocument(uid, docId, {
       stage,
       stageMessage: doc.stageMessage,
@@ -193,6 +244,7 @@ export async function ingestDocument(
   };
 
   const fail = async (stage: ProcessingStage, error: string): Promise<{ doc: KnowledgeDocument }> => {
+    timer.close();
     doc.stage = "failed";
     doc.stageMessage = `Failed while ${STAGE_MESSAGES[stage].toLowerCase()}`;
     doc.error = error;
@@ -241,7 +293,7 @@ export async function ingestDocument(
     flags,
   });
 
-  return runFromAnalysis(uid, doc, rawText, flags, stageHistory, enterStage, fail, emit);
+  return runFromAnalysis(uid, doc, rawText, flags, stageHistory, enterStage, fail, emit, timer);
 }
 
 /**
@@ -258,6 +310,7 @@ async function runFromAnalysis(
   enterStage: (s: ProcessingStage) => Promise<void>,
   fail: (s: ProcessingStage, e: string) => Promise<{ doc: KnowledgeDocument }>,
   emit: (e: PipelineEvent) => Promise<void>,
+  timer: StageTimer,
 ): Promise<{ doc: KnowledgeDocument; stats?: IngestStats }> {
   const docId = doc.id;
 
@@ -347,6 +400,7 @@ async function runFromAnalysis(
   }
 
   // ─── completed ─────────────────────────────────────────────────────────────
+  timer.close();
   doc.chunkCount = chunks.length;
   doc.stage = "completed";
   doc.stageMessage = STAGE_MESSAGES.completed;
@@ -375,7 +429,12 @@ async function runFromAnalysis(
     droppedUngrounded: result.dropped,
     conflicts,
     ...(result.aiError ? { aiError: result.aiError } : {}),
+    timings: { ...timer.totals, totalMs: timer.totalMs() },
   };
+
+  // One line per document, so a slow upload can be attributed to a stage
+  // instead of guessed at. Stage names and durations only — no user content.
+  console.log(`[Pipeline] ${docId} ${timer.summary()} · total ${timer.totalMs()}ms`);
 
   await emit({ type: "stage", docId, stage: "completed", message: STAGE_MESSAGES.completed, progress: 100 });
   await emit({ type: "done", docId, doc, stats });
@@ -505,14 +564,16 @@ export async function reprocessDocument(
   const emit = async (event: PipelineEvent) => {
     if (onEvent) await onEvent(event);
   };
+  const timer = new StageTimer(stageHistory);
   const enterStage = async (stage: ProcessingStage) => {
     doc.stage = stage;
     doc.stageMessage = STAGE_MESSAGES[stage];
-    stageHistory.push({ stage, at: new Date().toISOString() });
+    timer.enter(stage);
     await patchDocument(uid, docId, { stage, stageMessage: doc.stageMessage, stageHistory, flags });
     await emit({ type: "stage", docId, stage, message: STAGE_MESSAGES[stage], progress: STAGE_PROGRESS[stage] });
   };
   const fail = async (stage: ProcessingStage, error: string) => {
+    timer.close();
     doc.stage = "failed";
     doc.stageMessage = `Failed while ${STAGE_MESSAGES[stage].toLowerCase()}`;
     doc.error = error;
@@ -524,7 +585,7 @@ export async function reprocessDocument(
     return { doc };
   };
 
-  return runFromAnalysis(uid, doc, existing.rawText, flags, stageHistory, enterStage, fail, emit);
+  return runFromAnalysis(uid, doc, existing.rawText, flags, stageHistory, enterStage, fail, emit, timer);
 }
 
 // ─── Bulk ingestion ──────────────────────────────────────────────────────────

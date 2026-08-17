@@ -14,6 +14,7 @@
  * the system inventing companies, dates and job titles.
  */
 import { z } from "zod";
+import { normalizeDate } from "./normalize";
 import type { DocumentKind } from "./types";
 
 // ─── Primitives ──────────────────────────────────────────────────────────────
@@ -29,20 +30,41 @@ const optStr = (max: number) =>
     .transform((v) => (v ? v : undefined));
 
 /**
- * A date as the document states it. Accepts full ISO, year-month, bare year, or
- * "Present"/"Current". Anything else is rejected rather than guessed at — a
- * fabricated date is worse than a missing one on a resume.
+ * Values that mean "this date does not exist", which is the honest answer for
+ * the expiry of a certificate that never expires. The model has to put
+ * *something* in an optional date field when it comments on it, and these are
+ * what it reaches for.
  */
-const dateStr = z
-  .string()
-  .trim()
-  .max(40)
-  .regex(
-    /^(\d{4}(-\d{2}(-\d{2})?)?|present|current|ongoing)$/i,
-    'Date must be "YYYY", "YYYY-MM", "YYYY-MM-DD", or "Present"',
-  )
-  .optional()
-  .transform((v) => (v ? v : undefined));
+const DATE_ABSENT =
+  /^(n\/?a|none|null|nil|unknown|not\s*(applicable|specified|stated|available|mentioned)|no\s*expir\w*|does\s*not\s*expire|never(\s*expires)?|lifetime|permanent|indefinite|-+|—+)$/i;
+
+/**
+ * A date as the document states it, normalized to partial ISO.
+ *
+ * This field used to be a strict regex that *rejected* anything it did not
+ * recognize. The intent was right — a fabricated date is worse than a missing
+ * one — but the blast radius was wrong: because Zod fails the whole object, a
+ * single certificate whose expiry the model reported as "N/A" invalidated the
+ * entire extraction for that document. The extractor then burned all three
+ * retries on the same unfixable field and fell back to the heuristic path, so
+ * one cosmetic value cost the document its skills, projects and experience.
+ * That is the mechanism behind both the thin resumes and the slow uploads.
+ *
+ * Parsing instead of rejecting keeps the guarantee and widens the intake:
+ * `normalizeDate` returns undefined for anything it cannot read, so nothing is
+ * ever guessed, while real formats the model legitimately emits — "12 March
+ * 2024", "May 2024" — are now captured rather than thrown away with the
+ * document that contained them.
+ */
+const dateStr = z.preprocess((v) => {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  if (!s || DATE_ABSENT.test(s)) return undefined;
+  // Preserved verbatim: "ongoing" is a fact about the engagement, and
+  // normalizeDate deliberately returns undefined for it.
+  if (/^(present|current|ongoing|now)$/i.test(s)) return "Present";
+  return normalizeDate(s);
+}, z.string().max(40).optional());
 
 /** The verbatim supporting quote. Required on every extracted item. */
 const evidence = z

@@ -52,28 +52,8 @@ export const db = {
   setLocalAuth(a: LocalAuth) { const s = read(); s.localAuth = a; write(s); },
   getProfile: (): Profile | null => read().profile,
   setProfile(p: Profile) { const s = read(); s.profile = p; write(s); },
-  getTokens: (): OAuthTokens => {
-    try {
-      const c = cookies();
-      return {
-        github: c.get("github_token")?.value,
-        google: c.get("google_token")?.value,
-        linkedin: c.get("linkedin_token")?.value,
-        microsoft: c.get("microsoft_token")?.value,
-      };
-    } catch {
-      return read().tokens || {};
-    }
-  },
-  setToken(provider: keyof OAuthTokens, token: string) {
-    try {
-      const isProd = process.env.NODE_ENV === "production";
-      cookies().set(`${provider}_token`, token, { httpOnly: true, secure: isProd, sameSite: "lax", path: "/", maxAge: 60 * 60 * 24 * 7 });
-    } catch {}
-    const s = read();
-    s.tokens = s.tokens || {};
-    s.tokens[provider] = token;
-    write(s);
-  },
+  // OAuth token accessors used to live here. They wrote every user's token into
+  // one shared `tokens` object in this file, so any account could read a token
+  // another account had authorized. Per-user storage is in lib/connections.ts.
   wipe() { write(empty()); },
 };

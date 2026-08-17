@@ -127,29 +127,47 @@ text-embedding-ada-002:       1536-dim (OpenAI, paid)
 User clicks "Connect GitHub"
            │
            ▼
-   /api/auth/github
-   → Redirect to GitHub OAuth
+   POST /api/auth/github   (Firebase ID token attached)
+   → resolves uid, signs it into an HMAC `state` (10 min TTL)
+   → returns { url }; the browser navigates to it
            │
            ▼ (user approves)
    GitHub redirects to:
-   /api/auth/github/callback?code=xxx
+   /api/auth/github/callback?code=xxx&state=<signed>
            │
            ▼
-   exchangeCode() → access_token
-   db.setToken("github", token)
+   verifyState(state) → uid          (forged/expired ⇒ nothing stored)
+   exchangeCode()     → access_token
+   githubFetch("/user") → proves the token works, names the account
+   setConnection(uid, {...})          users/{uid}/connections/github
            │
            ▼
    User clicks "Import" in Settings
            │
            ▼
-   /api/connect/github (POST)
+   /api/connect/github (POST, authenticated)
+   getAccessToken(uid, "github")
    githubFetch("/user/repos") → repos[]
-   analyzeDoc() per repo → embedding
-   db.addDoc() each repo
+   ingestMany() → the shared pipeline, one document per repo
            │
            ▼
    Repos appear in Journey + Graph + Search
 ```
+
+Two properties this flow is built around:
+
+**The uid travels in the `state`.** The callback is a top-level redirect from
+GitHub and carries no Authorization header, so it has no other way to know which
+account is connecting. Signing the uid into `state` — which also makes it a real
+CSRF token — is what allows the credential to be stored against the right user.
+An earlier version stored every user's token in one process-global map, so one
+person connecting GitHub made every account read as connected and import against
+that person's token.
+
+**"Connected" is proven, not assumed.** The callback calls the provider's own
+identity endpoint before recording anything. A code exchange can succeed and
+still yield a token the API rejects (revoked install, declined scope); storing
+that would show a connection that does not work.
 
 ## Technology Stack
 

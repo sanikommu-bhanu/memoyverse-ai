@@ -1,14 +1,7 @@
-import { NextRequest, NextResponse } from "next/server";
-import { exchangeCode } from "@/lib/oauth";
-import { db } from "@/lib/store";
+import { NextRequest } from "next/server";
+import { handleCallback } from "@/lib/oauthRoutes";
+
+/** Provider redirect target for github. See lib/oauthRoutes.ts. */
 export async function GET(req: NextRequest) {
-  const code = new URL(req.url).searchParams.get("code");
-  if (!code) return NextResponse.redirect(new URL("/settings?error=github_denied", req.url));
-  try {
-    const token = await exchangeCode("github", code);
-    db.setToken("github", token);
-    return NextResponse.redirect(new URL("/settings?connected=github", req.url));
-  } catch (e: any) {
-    return NextResponse.redirect(new URL(`/settings?error=${encodeURIComponent(e.message)}`, req.url));
-  }
+  return handleCallback(req, "github");
 }

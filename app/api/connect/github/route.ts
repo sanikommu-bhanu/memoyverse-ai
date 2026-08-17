@@ -7,7 +7,7 @@
  * same chunk index.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/store";
+import { getAccessToken } from "@/lib/connections";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { notifyUser } from "@/lib/notify";
 import { ingestMany, type IngestInput, type PipelineEvent } from "@/lib/knowledge/pipeline";
@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
   if (isUidError(uidOrError)) return uidOrError;
   const uid = uidOrError;
 
-  const token = db.getTokens().github;
+  const token = await getAccessToken(uid, "github");
   if (!token) {
     return NextResponse.json({ error: "GitHub not connected" }, { status: 401 });
   }

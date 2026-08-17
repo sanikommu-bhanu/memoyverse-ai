@@ -50,6 +50,7 @@ export type SourceType =
   | "drive"
   | "onedrive"
   | "linkedin"
+  | "url"
   | "profile";
 
 // ─── Entities ────────────────────────────────────────────────────────────────

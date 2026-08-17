@@ -10,7 +10,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { resolveUid, isUidError } from "@/lib/authGuard";
 import { validateProfile, badRequest } from "@/lib/validate";
 import { getUserProfile, setUserProfile } from "@/lib/knowledge/store";
-import { getTokens } from "@/lib/hybridStore";
+import { listConnections } from "@/lib/connections";
 
 export async function GET(req: NextRequest) {
   const uidOrError = await resolveUid(req);
@@ -18,9 +18,10 @@ export async function GET(req: NextRequest) {
   try {
     return NextResponse.json({
       profile: await getUserProfile(uidOrError),
-      // Which providers are connected, so the UI can show real connection
-      // state rather than assuming.
-      tokens: getTokens(),
+      // This user's own connections, and never the credentials themselves.
+      // Previously this returned a process-global token map, so one account
+      // connecting GitHub made every other account render as connected.
+      connections: await listConnections(uidOrError),
     });
   } catch (e: unknown) {
     return NextResponse.json(

@@ -300,11 +300,16 @@ function renderEntry(entry: ResumeEntry, polished: Map<string, string[]>, showTe
   const right = entry.dateLabel ? ` *${entry.dateLabel}*` : "";
   lines.push(`### ${escapeMd(entry.heading)}`);
 
+  // Built conditionally: a personal project has no organization, and emitting
+  // the bold markers around an empty string printed a literal "****" before the
+  // date on every such entry.
   const subtitleParts = [entry.organization, entry.location].filter(Boolean);
-  if (subtitleParts.length || entry.dateLabel) {
-    lines.push(
-      `**${escapeMd(subtitleParts.join(", "))}**${subtitleParts.length && entry.dateLabel ? " —" : ""}${right}`.trim(),
-    );
+  if (subtitleParts.length && entry.dateLabel) {
+    lines.push(`**${escapeMd(subtitleParts.join(", "))}** —${right}`);
+  } else if (subtitleParts.length) {
+    lines.push(`**${escapeMd(subtitleParts.join(", "))}**`);
+  } else if (entry.dateLabel) {
+    lines.push(right.trim());
   }
 
   const bullets = polished.get(entry.entityId) ?? entry.bullets.map((b) => b.text);
