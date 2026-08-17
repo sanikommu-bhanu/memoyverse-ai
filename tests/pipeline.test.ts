@@ -558,3 +558,131 @@ describe("retrieval", () => {
     expect(matched.length).toBeLessThan(entities.length);
   });
 });
+
+describe("user isolation", () => {
+  // The local JSON store used to hold one unkeyed bucket, so every uid argument
+  // in lib/knowledge/store.ts was accepted and ignored and two users saw each
+  // other's entire knowledge base. Firestore was always path-scoped; this makes
+  // the local backend match, and keeps it that way.
+  const A = "iso-user-a";
+  const B = "iso-user-b";
+
+  beforeEach(async () => {
+    await wipeKnowledge(A);
+    await wipeKnowledge(B);
+  });
+
+  it("keeps one user's documents, entities and chunks out of another's", async () => {
+    await ingestDocument(A, {
+      docId: "a1", fileName: "a-resume.txt", mime: "text/plain",
+      sourceType: "upload", getText: async () => RESUME,
+    });
+    await ingestDocument(B, {
+      docId: "b1", fileName: "b-certificate.txt", mime: "text/plain",
+      sourceType: "upload", getText: async () => CERTIFICATE,
+    });
+
+    const [docsA, docsB] = [await listDocuments(A), await listDocuments(B)];
+    expect(docsA.map((d) => d.id)).toEqual(["a1"]);
+    expect(docsB.map((d) => d.id)).toEqual(["b1"]);
+
+    // Nothing B holds may cite a document that belongs to A.
+    const entB = await listEntities(B);
+    const citedByB = new Set(entB.flatMap((e) => e.sources.map((s) => s.docId)));
+    expect([...citedByB]).not.toContain("a1");
+
+    const entA = await listEntities(A);
+    const citedByA = new Set(entA.flatMap((e) => e.sources.map((s) => s.docId)));
+    expect([...citedByA]).not.toContain("b1");
+
+    for (const chunk of await listChunks(B)) expect(chunk.docId).toBe("b1");
+    for (const chunk of await listChunks(A)) expect(chunk.docId).toBe("a1");
+
+    // A document id that exists for A must not be readable through B's uid.
+    expect(await getDocument(B, "a1")).toBeNull();
+    expect(await getDocument(A, "b1")).toBeNull();
+  });
+
+  it("does not let one user's wipe delete another user's knowledge", async () => {
+    await ingestDocument(A, {
+      docId: "a1", fileName: "a.txt", mime: "text/plain",
+      sourceType: "upload", getText: async () => RESUME,
+    });
+    await ingestDocument(B, {
+      docId: "b1", fileName: "b.txt", mime: "text/plain",
+      sourceType: "upload", getText: async () => CERTIFICATE,
+    });
+
+    await wipeKnowledge(B);
+
+    expect(await listDocuments(B)).toHaveLength(0);
+    expect(await listDocuments(A), "A's documents must survive B's wipe").toHaveLength(1);
+    expect((await listEntities(A)).length).toBeGreaterThan(0);
+  });
+});
+
+describe("title specificity", () => {
+  const prov = (doc: string) =>
+    makeProvenance({ docId: doc, docTitle: doc, sourceType: "upload", confidence: 80, quote: "q" });
+
+  it("keeps the more specific job title when sources are equally authoritative", () => {
+    // The resume says "Intern"; the internship letter says "Software Engineering
+    // Intern". Both are uploads, so priority cannot decide — and the vaguer
+    // title should not win merely by being processed first.
+    const builder = new GraphBuilder();
+    const id = builder.upsert({
+      type: "experience", subtype: "internship", name: "Intern",
+      attributes: { title: "Intern", organization: "Nexora Technologies", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov("resume"),
+    });
+    builder.upsert({
+      type: "experience", subtype: "internship", name: "Software Engineering Intern",
+      attributes: {
+        title: "Software Engineering Intern",
+        organization: "Nexora Technologies",
+        dates: { start: "2024-06", end: "2024-08" },
+      },
+      provenance: prov("letter"),
+    });
+
+    expect(builder.getEntity(id)!.attributes.title).toBe("Software Engineering Intern");
+  });
+
+  it("works regardless of which document is processed first", () => {
+    const builder = new GraphBuilder();
+    const id = builder.upsert({
+      type: "experience", name: "Software Engineering Intern",
+      attributes: { title: "Software Engineering Intern", organization: "Nexora", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov("letter"),
+    });
+    builder.upsert({
+      type: "experience", name: "Intern",
+      attributes: { title: "Intern", organization: "Nexora", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov("resume"),
+    });
+
+    expect(builder.getEntity(id)!.attributes.title).toBe("Software Engineering Intern");
+  });
+
+  it("does not pick the longer of two genuinely different titles", () => {
+    // "Analyst" and "Senior Engineer" share nothing, so this is a real conflict
+    // and the priority rule must decide it, not string length.
+    const builder = new GraphBuilder();
+    const id = builder.upsert({
+      type: "experience", name: "Analyst",
+      attributes: { title: "Analyst", organization: "Acme", dates: { start: "2023-01", end: "2023-12" } },
+      provenance: prov("d1"),
+    });
+    builder.upsert({
+      type: "experience", name: "Senior Engineer",
+      attributes: { title: "Senior Engineer", organization: "Acme", dates: { start: "2023-01", end: "2023-12" } },
+      provenance: prov("d2"),
+    });
+
+    const entity = builder.getEntity(id)!;
+    expect(entity.attributes.title).toBe("Analyst");
+    // Both values are kept with their sources, which is the point of conflicts.
+    const conflict = entity.conflicts?.find((c) => c.attribute === "title");
+    expect(conflict?.values.map((v) => v.value).sort()).toEqual(["Analyst", "Senior Engineer"]);
+  });
+});

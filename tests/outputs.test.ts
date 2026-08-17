@@ -14,7 +14,7 @@ import { buildResumeData, factSheet } from "@/lib/resume/data";
 import { generateResume, renderResumeMarkdown, verifyClaim } from "@/lib/resume/generate";
 import { validateResumeMarkdown } from "@/lib/resume/validate";
 import { renderMarkdownToPdf, isPdfBuffer } from "@/lib/pdf/render";
-import { buildPortfolioContent } from "@/lib/portfolio/content";
+import { buildPortfolioContent, isGenericFiller } from "@/lib/portfolio/content";
 import { renderPortfolioHTML, renderEmptyPortfolio, esc } from "@/lib/portfolio/render";
 import { computeInsights, matchRoles } from "@/lib/insights";
 
@@ -396,6 +396,39 @@ describe("career insights", () => {
     for (const m of matches) {
       expect(m.match).toBeGreaterThanOrEqual(0);
       expect(m.match).toBeLessThanOrEqual(100);
+    }
+  });
+});
+
+describe("portfolio copy quality", () => {
+  // Requirement: the portfolio must read as written for this person. Stock
+  // phrases pass the fabrication check because they assert nothing checkable,
+  // so they are gated separately.
+  it("rejects stock filler phrases", () => {
+    for (const phrase of [
+      "Priya develops innovative solutions with Python",
+      "A passionate developer who loves building things",
+      "Results-driven engineer leveraging cutting-edge technologies",
+      "Experience across a wide range of various technologies",
+      "Solving real-world problems as a team player",
+      // The adjective is interchangeable; the emptiness is structural.
+      "Priya develops data-driven solutions with Python",
+      "Builds scalable solutions for modern teams",
+    ]) {
+      expect(isGenericFiller(phrase), `"${phrase}" should be rejected`).toBe(true);
+    }
+  });
+
+  it("accepts specific, grounded copy", () => {
+    for (const phrase of [
+      "Builds image-classification models in TensorFlow and OpenCV",
+      "Software engineering intern at Nexora Technologies, working in Python and PostgreSQL",
+      "Final-year Computer Science student at Pune Institute of Technology",
+      // A real employer whose name contains "Solutions" is a fact, not filler.
+      "Software engineer at Acme Solutions, working on billing infrastructure",
+      "Interned at Infosys Solutions building PostgreSQL reporting tools",
+    ]) {
+      expect(isGenericFiller(phrase), `"${phrase}" should be accepted`).toBe(false);
     }
   });
 });

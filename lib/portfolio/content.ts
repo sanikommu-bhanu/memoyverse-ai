@@ -161,13 +161,51 @@ const WriteSchema = z.object({
     .default([]),
 });
 
+/**
+ * Stock phrases that carry no information about this particular person.
+ *
+ * A portfolio's job is to say what someone actually did; a sentence that would
+ * read identically on any developer's site has failed at that regardless of
+ * whether it is technically true. These survive the fabrication check precisely
+ * because they assert nothing checkable, so they need their own gate.
+ */
+const GENERIC_FILLER = new RegExp(
+  [
+    "cutting[- ]edge", "passionate", "dynamic professional", "wide range of",
+    "various technologies", "real[- ]world problems", "tech enthusiast",
+    "eager to learn", "team player", "think outside the box", "leverag(e|ing)",
+    "state[- ]of[- ]the[- ]art", "seamless(ly)? integrat", "robust and scalable",
+    "results[- ]driven", "value[- ]driven", "solutions?[- ]oriented",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * "… solutions" used as a stand-in for the actual work.
+ *
+ * Structural rather than a fixed phrase, because blocking "innovative
+ * solutions" alone is whack-a-mole — the model answered "data-driven
+ * solutions" on the very next run. What makes it empty is the noun standing in
+ * for the work, whatever adjective precedes it.
+ *
+ * Deliberately case-sensitive on the preceding word: an employer genuinely
+ * named "Acme Solutions" or "Infosys Solutions" is a fact and must survive.
+ * Only a lowercase modifier marks the vague usage.
+ */
+const VAGUE_SOLUTIONS = /\b[a-z]+(?:[- ][a-z]+)?\s+solutions?\b/;
+
+export function isGenericFiller(text: string): boolean {
+  return GENERIC_FILLER.test(text) || VAGUE_SOLUTIONS.test(text);
+}
+
 const WRITE_RULES = `You are writing copy for a personal professional portfolio website.
 
 ABSOLUTE RULES:
 1. Use ONLY the facts provided. Never invent a company, product, technology, metric, percentage, duration, team size or result.
 2. If a project has no stated outcome or numbers, describe what was built and why — do not imply impact that is not recorded.
 3. Keep every proper noun exactly as written in the facts.
-4. Write in third person or neutral voice. No "I am a passionate developer", no "results-driven professional", no "journey", no "cutting-edge", no "leveraging".
+4. Write in third person or neutral voice. Banned phrases — these say nothing and make the page read as generated: "passionate", "results-driven", "journey", "cutting-edge", "leveraging", "innovative solutions", "solutions-oriented", "dynamic professional", "wide range of", "various technologies", "real-world problems", "tech enthusiast", "eager to learn".
+4a. Prefer the concrete over the abstract. Name the actual domain and tools — "builds image-classification models in TensorFlow" — never a category like "develops innovative solutions". If you cannot be specific from the facts, be shorter.
 5. Each project description is 2–3 sentences following: what problem it addresses, what was built and with what, and what the person contributed — only for the parts the facts actually cover.
 6. The tagline is one clause, at most 12 words, naming what this person actually works on.
 7. The about paragraph is 3–4 sentences grounded entirely in the listed experience, education and projects.`;
@@ -283,12 +321,17 @@ async function writeCopy(
 
   let rejected = 0;
 
+  // The tagline and the about paragraph are the two places the model reaches
+  // for filler, because they are the only free-form prose on the page. The
+  // prompt forbids it; this enforces it. Rejecting is safe — both fields are
+  // optional, and the renderer omits what is absent rather than showing a
+  // placeholder, so an empty tagline beats "develops innovative solutions".
   if (parsed.tagline) {
-    if (verifyClaim(parsed.tagline, allSource)) rejected++;
+    if (verifyClaim(parsed.tagline, allSource) || isGenericFiller(parsed.tagline)) rejected++;
     else content.tagline = parsed.tagline;
   }
   if (parsed.about) {
-    if (verifyClaim(parsed.about, allSource)) rejected++;
+    if (verifyClaim(parsed.about, allSource) || isGenericFiller(parsed.about)) rejected++;
     else content.about = parsed.about;
   }
   for (const p of parsed.projects) {

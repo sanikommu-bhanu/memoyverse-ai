@@ -6,11 +6,18 @@
  * any cloud credentials. The two backends are behind one interface; nothing
  * above this file knows which is active.
  *
- * Isolation rule, inherited from lib/hybridStore.ts and deliberately repeated
- * here: when Firebase IS configured but a Firestore call fails, we do NOT fall
- * back to the local file. That file is a single shared bucket with no per-user
- * scoping, so degrading into it on error would mix users' data together. Errors
- * propagate and the API route reports a real failure instead.
+ * Isolation is structural in both backends. Firestore scopes every collection
+ * under `users/{uid}/…`; the local file holds one bucket per uid. Neither can
+ * return another user's record for a given uid, because neither has a path to
+ * it.
+ *
+ * Two rules protect that:
+ *   - When Firebase is configured but a Firestore call fails, we do NOT fall
+ *     back to the local file. Errors propagate and the route reports a real
+ *     failure.
+ *   - When Firebase is configured but the Admin SDK failed to initialise,
+ *     `firestoreActive()` throws rather than quietly selecting the local
+ *     backend for authenticated users.
  */
 import fs from "fs";
 import path from "path";
@@ -43,8 +50,25 @@ export function pruneUndefined<T>(value: T): T {
   return value;
 }
 
+/**
+ * Whether the Firestore backend is serving this request.
+ *
+ * Fails closed. If Firebase is configured but the Admin SDK could not
+ * initialise, this throws rather than returning false — returning false would
+ * silently route real, authenticated users into the local JSON store, and every
+ * one of them would land in the same bucket. A loud failure is the only safe
+ * outcome, because the alternative is a cross-user data leak that looks like
+ * the application working.
+ */
 function firestoreActive(): boolean {
-  return isAdminConfigured() && adminDB() !== null;
+  if (!isAdminConfigured()) return false;
+  if (adminDB() === null) {
+    throw new Error(
+      "Firebase Admin is configured but failed to initialise, so user data cannot be isolated. " +
+        "Check FIREBASE_ADMIN_* credentials.",
+    );
+  }
+  return true;
 }
 
 // ─── Local JSON backend ──────────────────────────────────────────────────────
@@ -64,18 +88,38 @@ function emptyLocal(): LocalKnowledge {
   return { documents: {}, entities: {}, relations: {}, chunks: {}, profile: null };
 }
 
-function readLocal(): LocalKnowledge {
+/**
+ * The local file holds one bucket per uid.
+ *
+ * It used to hold a single unkeyed bucket, so every `uid` argument in this
+ * module was accepted and then ignored: two users in local mode saw each
+ * other's documents, entities and chunks in full. That was survivable only
+ * while local mode was strictly single-user, which is not a property anything
+ * enforced. Keying by uid makes the isolation structural here too, so the two
+ * backends behave the same way instead of only one of them being safe.
+ */
+type LocalFile = Record<string, LocalKnowledge>;
+
+function readAllLocal(): LocalFile {
   try {
-    if (!fs.existsSync(LOCAL_FILE)) return emptyLocal();
-    return { ...emptyLocal(), ...JSON.parse(fs.readFileSync(LOCAL_FILE, "utf-8")) };
+    if (!fs.existsSync(LOCAL_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(LOCAL_FILE, "utf-8")) as LocalFile;
+    return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
-    return emptyLocal();
+    return {};
   }
 }
 
-function writeLocal(data: LocalKnowledge): void {
+function readLocal(uid: string): LocalKnowledge {
+  const bucket = readAllLocal()[uid];
+  return bucket ? { ...emptyLocal(), ...bucket } : emptyLocal();
+}
+
+function writeLocal(uid: string, data: LocalKnowledge): void {
   if (!fs.existsSync(LOCAL_DIR)) fs.mkdirSync(LOCAL_DIR, { recursive: true });
-  fs.writeFileSync(LOCAL_FILE, JSON.stringify(data, null, 2));
+  const all = readAllLocal();
+  all[uid] = data;
+  fs.writeFileSync(LOCAL_FILE, JSON.stringify(all, null, 2));
 }
 
 // ─── Collection helpers ──────────────────────────────────────────────────────
@@ -127,9 +171,9 @@ export async function putDocument(uid: string, doc: KnowledgeDocument): Promise<
     await col(uid, "documents").doc(doc.id).set(clean);
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   data.documents[doc.id] = clean;
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 export async function getDocument(
@@ -140,7 +184,7 @@ export async function getDocument(
     const snap = await col(uid, "documents").doc(id).get();
     return snap.exists ? (snap.data() as KnowledgeDocument) : null;
   }
-  return readLocal().documents[id] ?? null;
+  return readLocal(uid).documents[id] ?? null;
 }
 
 export async function listDocuments(
@@ -154,7 +198,7 @@ export async function listDocuments(
       .get();
     return snap.docs.map((d) => d.data() as KnowledgeDocument);
   }
-  return Object.values(readLocal().documents)
+  return Object.values(readLocal(uid).documents)
     .sort((a, b) => (a.uploadedAt < b.uploadedAt ? 1 : -1))
     .slice(0, limit);
 }
@@ -173,11 +217,11 @@ export async function patchDocument(
     await col(uid, "documents").doc(id).set(clean, { merge: true });
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   const existing = data.documents[id];
   if (!existing) return;
   data.documents[id] = { ...existing, ...clean };
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 /**
@@ -241,7 +285,7 @@ export async function deleteDocumentCascade(uid: string, docId: string): Promise
     return;
   }
 
-  const data = readLocal();
+  const data = readLocal(uid);
   delete data.documents[docId];
   for (const [id, c] of Object.entries(data.chunks)) {
     if (c.docId === docId) delete data.chunks[id];
@@ -250,7 +294,7 @@ export async function deleteDocumentCascade(uid: string, docId: string): Promise
   for (const id of relationDeletes) delete data.relations[id];
   for (const e of entityUpdates) data.entities[e.id] = e;
   for (const r of relationUpdates) data.relations[r.id] = r;
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 // ─── Entities ────────────────────────────────────────────────────────────────
@@ -260,7 +304,7 @@ export async function listEntities(uid: string): Promise<Entity[]> {
     const snap = await col(uid, "entities").get();
     return snap.docs.map((d) => d.data() as Entity);
   }
-  return Object.values(readLocal().entities);
+  return Object.values(readLocal(uid).entities);
 }
 
 export async function putEntities(uid: string, entities: Entity[]): Promise<void> {
@@ -271,9 +315,9 @@ export async function putEntities(uid: string, entities: Entity[]): Promise<void
     );
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   for (const e of entities) data.entities[e.id] = pruneUndefined(e);
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 // ─── Relations ───────────────────────────────────────────────────────────────
@@ -283,7 +327,7 @@ export async function listRelations(uid: string): Promise<Relation[]> {
     const snap = await col(uid, "relations").get();
     return snap.docs.map((d) => d.data() as Relation);
   }
-  return Object.values(readLocal().relations);
+  return Object.values(readLocal(uid).relations);
 }
 
 export async function putRelations(uid: string, relations: Relation[]): Promise<void> {
@@ -294,9 +338,9 @@ export async function putRelations(uid: string, relations: Relation[]): Promise<
     );
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   for (const r of relations) data.relations[r.id] = pruneUndefined(r);
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 // ─── Chunks ──────────────────────────────────────────────────────────────────
@@ -309,9 +353,9 @@ export async function putChunks(uid: string, chunks: KnowledgeChunk[]): Promise<
     );
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   for (const c of chunks) data.chunks[c.id] = pruneUndefined(c);
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 export async function deleteChunksForDocument(uid: string, docId: string): Promise<void> {
@@ -320,11 +364,11 @@ export async function deleteChunksForDocument(uid: string, docId: string): Promi
     await deleteInBatches(snap.docs.map((d) => d.ref));
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   for (const [id, c] of Object.entries(data.chunks)) {
     if (c.docId === docId) delete data.chunks[id];
   }
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 /**
@@ -338,7 +382,7 @@ export async function listChunks(uid: string, limit = 5000): Promise<KnowledgeCh
     const snap = await col(uid, "chunks").limit(limit).get();
     return snap.docs.map((d) => d.data() as KnowledgeChunk);
   }
-  return Object.values(readLocal().chunks).slice(0, limit);
+  return Object.values(readLocal(uid).chunks).slice(0, limit);
 }
 
 // ─── Profile ─────────────────────────────────────────────────────────────────
@@ -350,7 +394,7 @@ export async function getUserProfile(uid: string): Promise<UserProfile | null> {
     const snap = await db.collection("users").doc(uid).get();
     return (snap.data()?.profile as UserProfile) ?? null;
   }
-  return readLocal().profile;
+  return readLocal(uid).profile;
 }
 
 export async function setUserProfile(uid: string, profile: UserProfile): Promise<void> {
@@ -361,9 +405,9 @@ export async function setUserProfile(uid: string, profile: UserProfile): Promise
     await db.collection("users").doc(uid).set({ profile: clean }, { merge: true });
     return;
   }
-  const data = readLocal();
+  const data = readLocal(uid);
   data.profile = clean;
-  writeLocal(data);
+  writeLocal(uid, data);
 }
 
 // ─── Wipe ────────────────────────────────────────────────────────────────────
@@ -377,5 +421,7 @@ export async function wipeKnowledge(uid: string): Promise<void> {
     }
     return;
   }
-  writeLocal(emptyLocal());
+  // Only this user's bucket — the previous call emptied the whole file, so one
+  // user deleting their data wiped everyone's.
+  writeLocal(uid, emptyLocal());
 }

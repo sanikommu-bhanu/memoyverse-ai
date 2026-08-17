@@ -138,6 +138,25 @@ function mergeDates(existing?: DateRange, incoming?: DateRange): DateRange | und
   };
 }
 
+/**
+ * The more specific of two job titles, or null when neither contains the other.
+ *
+ * Containment is the whole test. "Intern" inside "Software Engineering Intern"
+ * means the two name one role at different levels of detail, so the detailed
+ * one wins. "Analyst" against "Engineer" share nothing, so they are a real
+ * disagreement and the normal priority rule decides — this must not silently
+ * pick the longer of two genuinely different titles.
+ */
+function preferSpecificTitle(a: string, b: string): string | null {
+  const norm = (s: string) => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
+  const na = norm(a);
+  const nb = norm(b);
+  if (na === nb) return null;
+  if (na.includes(nb)) return a;
+  if (nb.includes(na)) return b;
+  return null;
+}
+
 interface MergeAttributesResult {
   attributes: EntityAttributes;
   conflicts: AttributeConflict[];
@@ -200,11 +219,27 @@ export function mergeAttributes(
       continue;
     }
 
-    const winner = incomingPriority > existingPriority ? String(value) : String(current);
+    // Equal-priority sources need a tiebreak, and "whichever was processed
+    // first" is not one. For a job title it is decidable: when one title
+    // contains the other, the longer is strictly more specific — an internship
+    // letter saying "Software Engineering Intern" and a resume saying "Intern"
+    // describe one role, and the specific wording is what belongs on a resume.
+    // Restricted to `title` on purpose: for an organization the longer form is
+    // usually worse ("Nexora Technologies Pvt Ltd" over "Nexora Technologies").
+    const tiedOnPriority = incomingPriority === existingPriority;
+    const moreSpecific =
+      tiedOnPriority && key === "title"
+        ? preferSpecificTitle(String(current), String(value))
+        : null;
+
+    const winner =
+      moreSpecific ?? (incomingPriority > existingPriority ? String(value) : String(current));
     const reason =
-      incomingPriority > existingPriority
-        ? `"${incomingProv.docTitle}" is a higher-priority or more recent source`
-        : `existing value comes from a higher-priority or more recent source`;
+      moreSpecific !== null
+        ? `both sources are equally authoritative; kept the more specific title`
+        : incomingPriority > existingPriority
+          ? `"${incomingProv.docTitle}" is a higher-priority or more recent source`
+          : `existing value comes from a higher-priority or more recent source`;
 
     (attributes as Record<string, unknown>)[key] = winner;
 
