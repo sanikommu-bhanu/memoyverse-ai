@@ -29,7 +29,11 @@ export default defineConfig({
   test: {
     environment: "node",
     root: path.resolve(__dirname, ".."),
-    include: ["harness/**/*.harness.ts"],
+    // Named explicitly, never globbed. A `harness/**` glob also picked up the
+    // harnesses written for vitest.profile.config.ts — and because *this*
+    // config keeps the real Firebase credentials, those seeded their test uids
+    // into the developer's live Firestore instead of the local JSON store.
+    include: ["harness/resume.harness.ts"],
     fileParallelism: false,
     // Real extraction over several documents plus PDF rendering; the unit
     // suite's 30s ceiling is far too low for a live model round trip.

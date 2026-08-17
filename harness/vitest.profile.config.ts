@@ -32,7 +32,7 @@ export default defineConfig({
   test: {
     environment: "node",
     root: path.resolve(__dirname, ".."),
-    include: ["harness/profile.harness.ts"],
+    include: ["harness/profile.harness.ts", "harness/outputs.harness.ts", "harness/url.harness.ts"],
     fileParallelism: false,
     testTimeout: 600_000,
     hookTimeout: 600_000,

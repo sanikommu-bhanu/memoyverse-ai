@@ -261,6 +261,33 @@ A document whose embedding failed keeps its extracted entities. Retrying resumes
 
 `ingestMany` runs with bounded concurrency (default 2, because the AI and embedding providers are rate-limited) and **per-document failure isolation** — one corrupt PDF in a batch of twenty does not take the other nineteen down.
 
+### Upload does not wait for analysis
+
+Analysis is one model call measured at 14–137 seconds (see *Known limitations*). Making the user watch it is the single biggest source of perceived slowness, and no local optimization changes it — so upload stores the bytes and answers immediately:
+
+```
+POST /api/upload
+  validate → hash → dedupe → store bytes in Firebase Storage
+  → create document record (stage: uploaded, queuedAt set)
+  → RETURN                                    ← fast, no model call
+
+client POSTs /api/jobs/drain          ← starts processing now
+Vercel cron GETs /api/jobs/drain      ← every 5 min, catches orphaned work
+  → claim a document (atomic, leased)
+  → download original → extract → analyze → embed → index → completed
+  → release lease
+```
+
+**The document is the job.** There is no separate queue collection, because two records describing the same work eventually disagree — a job row saying "pending" beside a document saying "completed" is a bug with no correct resolution. The queue is three fields on the document: `queuedAt`, `leaseUntil`, `nextAttemptAt`.
+
+**Why leases rather than an in-memory queue.** On serverless a function may be frozen the moment its response is written, so "respond, then keep working" is unreliable and an in-memory queue does not survive at all. Claiming is a Firestore transaction, so concurrent workers produce exactly one winner. A worker killed mid-flight leaves an *expiring* lease rather than a stuck document — once it lapses the work is claimable again, making crash recovery automatic.
+
+**Retries resume, they do not restart.** A failed attempt keeps every stage that already succeeded and backs off 15s → 60s → 240s. After three attempts the document is left failed with its error visible rather than retried forever.
+
+**Honest fallback.** Background processing needs the original bytes, which means Firebase Storage — a later invocation cannot read this request's temp file. Without Storage configured, upload processes synchronously in-request and streams NDJSON as before, rather than queueing work that nothing could ever pick up.
+
+`CRON_SECRET` authorizes the sweep; Vercel Cron sends it as `Authorization: Bearer <secret>`. Without it the `GET` simply reports the caller's own queue, which is what the upload screen polls.
+
 ---
 
 ## How fabrication is prevented
@@ -356,9 +383,14 @@ users/{uid}
   └── notifications/{id}
 ```
 
-Firestore when Firebase Admin is configured; a single JSON file under the OS temp directory otherwise, so the app runs locally with no cloud credentials.
+Firestore when Firebase Admin is configured; a JSON file under the OS temp directory otherwise, so the app runs locally with no cloud credentials. OAuth credentials live alongside the rest at `users/{uid}/connections/{provider}` and are never returned to the browser — Settings receives connection state and an account label only.
 
-**Isolation rule.** When Firebase *is* configured but a Firestore call fails, the code does **not** fall back to the local file. That file is a single shared bucket with no per-user scoping, so degrading into it on error would mix users' data together. Errors propagate and the API returns a real failure.
+**Isolation is structural in both backends.** Firestore scopes every collection under `users/{uid}/…`; the local file holds one bucket per uid. Neither backend has a path from one user's id to another user's record. Two rules protect that:
+
+- When Firebase *is* configured but a Firestore call fails, the code does **not** fall back to the local file. Errors propagate and the API returns a real failure.
+- When Firebase is configured but the Admin SDK fails to *initialise*, `firestoreActive()` throws rather than quietly selecting the local backend. Returning `false` there would route real authenticated users into local storage — the one path by which a shared bucket could ever have held more than one user.
+
+The local backend was previously a single unkeyed bucket: every `uid` argument was accepted and ignored, so two users in local mode saw each other's documents, entities and chunks in full, and one user's "delete everything" wiped the other's. `tests/pipeline.test.ts` covers both directions of the isolation and the scoped wipe.
 
 **Index exemptions.** `firestore.indexes.json` disables automatic indexing on `rawText`, `chunks.text`, `chunks.embedding` and the provenance arrays. Firestore auto-indexes every string and array field and caps an index entry at 7.5 KiB — a 40,000-character `rawText` or a 1024-float embedding would exceed that and Firestore would reject the write.
 
@@ -396,6 +428,21 @@ npm run dev              # http://localhost:3000
 | `npm run lint` | ESLint |
 | `npm test` | Vitest suite |
 
+**Observation harnesses** (`harness/`) run the real pipeline against the real model. They are excluded from `npm test` deliberately — a suite that spends API quota on every run stops being run — and write artifacts to `harness/out/`.
+
+| Command | Purpose |
+|---|---|
+| `npx vitest run --config harness/vitest.harness.config.ts` | Ingest fixtures → generate a resume → render all four PDF templates |
+| `npx vitest run --config harness/vitest.profile.config.ts` | Per-stage timing breakdown, plus portfolio/graph/insights/isolation |
+| `npx vitest run --config harness/vitest.profile.config.ts harness/url.harness.ts` | Live URL fetches (GitHub API, HTML, redirects, 404) and the SSRF guard |
+| `node harness/inspect-pdf.js` | Parse generated PDFs back out and report page count, extractable text and layout defects |
+| `npx vitest run --config harness/vitest.firestore.config.ts` | The Firestore claim transaction under real concurrency. **Writes to the configured project** under `txn-harness`, and deletes it in a `finally` |
+| `node harness/cleanup-firestore.js [--delete]` | Report or remove harness test uids from Firestore |
+
+Verified against a live project: 5 concurrent workers racing for 1 document produce exactly 1 winner; 9 workers across 3 documents claim each exactly once; an expired lease is reclaimed rather than stranding the work.
+
+The profile and outputs harnesses **refuse to run when Firebase Admin is configured**, and their config blanks the credentials. They seed and wipe synthetic uids, so pointing them at a live project writes test data into the real database — which a too-broad `harness/**` glob once did. The guard lives in the harness files themselves so a later config edit cannot reintroduce it.
+
 ---
 
 ## Environment variables
@@ -430,6 +477,29 @@ All optional — a provider without credentials shows as **disconnected** in Set
 | OneDrive | `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET`, `MICROSOFT_TENANT_ID` | `Files.Read User.Read` |
 
 Set `NEXT_PUBLIC_APP_URL` so OAuth redirect URIs resolve correctly. Each provider's callback is `{APP_URL}/api/auth/{provider}/callback`.
+
+`CRON_SECRET` authorizes the background-processing sweep at `GET /api/jobs/drain`. Set it in production; Vercel Cron sends it as a bearer token. Without it the sweep is disabled and processing relies on the client's own drain call.
+
+`OAUTH_STATE_SECRET` signs the OAuth `state` parameter. If unset it falls back to `FIREBASE_ADMIN_PRIVATE_KEY`, so most deployments need not set it — but set it explicitly if you use OAuth without Firebase Admin.
+
+**How a connection is made, and why it works this way**
+
+```
+POST /api/auth/{provider}   ← authenticated, returns { url }
+    the caller's uid is signed into the OAuth `state` (HMAC, 10-minute TTL)
+browser → provider consent screen
+GET  /api/auth/{provider}/callback?code&state
+    verify state → recover uid → exchange code
+    → call the provider's identity endpoint to PROVE the token works
+    → store at users/{uid}/connections/{provider}
+```
+
+Two properties this buys:
+
+- **Connections are per-user.** The callback is a top-level redirect and carries no `Authorization` header, so the signed `state` is the only way to know whose connection it is. It doubles as the CSRF token.
+- **"Connected" is proven, not assumed.** A code exchange can succeed and still yield a token every API call rejects — a revoked install, or a scope the user unticked. Nothing is stored until an identity call succeeds, so the tick in Settings means the connection works, and it names the account it belongs to.
+
+Disconnecting is `POST /api/connect/{provider}/disconnect`.
 
 ---
 
@@ -469,6 +539,10 @@ All routes require a Firebase ID token in `Authorization: Bearer <token>` when F
 | `POST` | `/api/connect/drive` | Downloads and analyzes real file contents. **Streams NDJSON** |
 | `POST` | `/api/connect/onedrive` | Downloads and analyzes real file contents. **Streams NDJSON** |
 | `POST` | `/api/connect/linkedin` | Name and email only — see limitations |
+| `POST` | `/api/connect/url` | Imports a pasted link: web page, hosted PDF/DOCX, or public GitHub repo. **Streams NDJSON** |
+| `POST` | `/api/connect/{provider}/disconnect` | Removes this account's stored credential |
+| `POST` | `/api/jobs/drain` | Claims and processes this user's queued documents |
+| `GET` | `/api/jobs/drain` | Queue counts for the caller; with `CRON_SECRET`, sweeps orphaned work across users |
 | `GET`/`POST` | `/api/reembed` | Re-embed chunks stranded in the local vector space |
 | `GET` | `/api/health` | Live provider status — actually calls Cohere |
 
@@ -561,6 +635,25 @@ Stated plainly, because a system built on provenance should be honest about its 
 **Cross-instance concurrency.** Merging a document is a read-modify-write across the whole entity set. `lib/knowledge/lock.ts` serializes this per user *in process*, which covers every case the app creates — bulk uploads, imports and reprocessing all run in one request. Two separate requests for the same user landing on two server instances simultaneously would still race; closing that fully needs a Firestore transaction spanning the entity collection.
 
 **Trial-key throughput.** Cohere trial keys allow 5 embed calls/min. Chunk embedding is batched into a single call per document to stay under it, but a 20-file bulk upload will still be paced by the throttle queue.
+
+**Upload latency is the model call, and it is not ours to fix.** Measured with `harness/profile.harness.ts` over the fixture documents:
+
+| stage | time |
+|---|---|
+| extracting | 6–116 ms |
+| structuring | 37–104 ms |
+| embedding | 365–662 ms |
+| indexing | 20–200 ms |
+| **analyzing** (one Cohere call) | **14,000–137,000 ms** |
+
+Analysis is **98–99%** of every document's processing time; everything else combined is under one second. Two consequences worth stating, because both contradict the obvious instinct:
+
+- Optimizing storage, chunking, batching or indexing cannot yield more than ~1%. They are already sub-second.
+- **Raising concurrency makes it worse.** Two documents in parallel took the resume from 102s to 180s and the project report from 60s to 135s, for a 5% improvement in total. Cohere throttles per account, so parallel requests queue and each one's latency inflates.
+
+The same document also varies from 14s to 137s across runs for identical work, so this is provider-side queueing rather than anything in the prompt. An attempt to cut output tokens by bounding evidence-quote length was measured and **made totals worse**; it was reverted rather than kept on the strength of the theory.
+
+The fix is architectural rather than numerical, and it is implemented: upload stores the bytes and returns, and analysis happens in a background drain (see *Upload does not wait for analysis*). The model call is exactly as slow as it was — the user is simply no longer held behind it. Stage timings are recorded on every `StageRecord.ms` and surfaced on `IngestStats.timings` so this stays measurable rather than argued about.
 
 **Scanned-document quality.** OCR runs through Tesseract with sharp preprocessing. Low-resolution scans yield poor text, and the evidence rule then correctly rejects extractions it cannot ground — a failure that is visible rather than silent, but a failure.
 

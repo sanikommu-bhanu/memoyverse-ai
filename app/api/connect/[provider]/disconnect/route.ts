@@ -1,10 +1,10 @@
 /**
- * Removes one provider connection from the authenticated account.
- *
- * Scoped to the caller's uid, so disconnecting cannot reach another user's
- * credential — the reason this is a route rather than a client-side state reset
- * is that the credential lives on the server and has to be deleted there.
- */
+* Removes one provider connection from the authenticated account.
+*
+* Scoped to the caller's uid, so disconnecting cannot reach another user's
+* credential — the reason this is a route rather than a client-side state reset
+* is that the credential lives on the server and has to be deleted there.
+*/
 import { NextRequest, NextResponse } from "next/server";
 import { resolveUidLimited, isUidError } from "@/lib/authGuard";
 import { deleteConnection, isProvider } from "@/lib/connections";

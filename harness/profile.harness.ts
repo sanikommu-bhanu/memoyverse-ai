@@ -14,6 +14,22 @@ import { describe, it } from "vitest";
 import { RESUME, CERTIFICATE, INTERNSHIP_LETTER, PROJECT_REPORT } from "../tests/fixtures";
 import { ingestDocument, ingestMany, type IngestInput } from "../lib/knowledge/pipeline";
 import { wipeKnowledge } from "../lib/knowledge/store";
+import { isAdminConfigured } from "../lib/firebaseAdmin";
+
+/**
+ * Refuses to run against a real project.
+ *
+ * This harness seeds and wipes synthetic uids. Pointed at a live Firestore it
+ * writes that test data into the real database — which is exactly what a
+ * too-broad glob in vitest.harness.config.ts once caused. The config was fixed,
+ * but a guard here cannot be undone by the next config edit.
+ */
+if (isAdminConfigured()) {
+  throw new Error(
+    "This harness must run with Firebase Admin unconfigured (use harness/vitest.profile.config.ts). " +
+      "Refusing to seed test data into a live Firestore.",
+  );
+}
 
 const UID = "profile-harness";
 
