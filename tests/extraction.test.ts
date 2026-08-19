@@ -37,6 +37,22 @@ describe("schema validation", () => {
     expect(outcome.errors).toContain("title");
   });
 
+  it("truncates an over-long quote rather than failing the whole document", () => {
+    // A model that quotes a paragraph where a sentence would do used to cost a
+    // full re-extraction call — the most expensive thing the pipeline does.
+    const long = "Trained an image classification model to identify leaf disease. ".repeat(12);
+    expect(long.length).toBeGreaterThan(600);
+    const outcome = validateExtraction({
+      ...MINIMAL,
+      projects: [{ name: "Crop Disease Detector", evidence: long, confidence: 85 }],
+    });
+    expect(outcome.ok).toBe(true);
+    const kept = outcome.data!.projects[0].evidence;
+    expect(kept.length).toBeLessThanOrEqual(600);
+    // The surviving prefix is still verbatim, so the grounding check still holds.
+    expect(isGrounded(kept, long)).toBe(true);
+  });
+
   it("rejects an item with no evidence quote", () => {
     const outcome = validateExtraction({
       ...MINIMAL,
