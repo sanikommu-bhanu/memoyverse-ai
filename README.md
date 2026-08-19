@@ -263,7 +263,7 @@ A document whose embedding failed keeps its extracted entities. Retrying resumes
 
 ### Upload does not wait for analysis
 
-Analysis is one model call measured at 14–137 seconds (see *Known limitations*). Making the user watch it is the single biggest source of perceived slowness, and no local optimization changes it — so upload stores the bytes and answers immediately:
+Analysis is one model call measured at 7–26 seconds, and several times that before the extraction model was changed (see *Known limitations*). It still dominates every upload and still varies several-fold run to run, so making the user watch it is the single biggest source of perceived slowness — upload stores the bytes and answers immediately:
 
 ```
 POST /api/upload
@@ -434,6 +434,7 @@ npm run dev              # http://localhost:3000
 |---|---|
 | `npx vitest run --config harness/vitest.harness.config.ts` | Ingest fixtures → generate a resume → render all four PDF templates |
 | `npx vitest run --config harness/vitest.profile.config.ts` | Per-stage timing breakdown, plus portfolio/graph/insights/isolation |
+| `npx vitest run --config harness/vitest.bench.config.ts` | Times the real extraction prompt on each candidate Cohere model and validates each result against the schema |
 | `npx vitest run --config harness/vitest.profile.config.ts harness/url.harness.ts` | Live URL fetches (GitHub API, HTML, redirects, 404) and the SSRF guard |
 | `node harness/inspect-pdf.js` | Parse generated PDFs back out and report page count, extractable text and layout defects |
 | `npx vitest run --config harness/vitest.firestore.config.ts` | The Firestore claim transaction under real concurrency. **Writes to the configured project** under `txn-harness`, and deletes it in a `finally` |
@@ -636,24 +637,33 @@ Stated plainly, because a system built on provenance should be honest about its 
 
 **Trial-key throughput.** Cohere trial keys allow 5 embed calls/min. Chunk embedding is batched into a single call per document to stay under it, but a 20-file bulk upload will still be paced by the throttle queue.
 
-**Upload latency is the model call, and it is not ours to fix.** Measured with `harness/profile.harness.ts` over the fixture documents:
+**Upload latency is the model call — and most of it was the model *choice*.** Measured with `harness/profile.harness.ts` over the fixture documents:
 
 | stage | time |
 |---|---|
 | extracting | 6–116 ms |
-| structuring | 37–104 ms |
-| embedding | 365–662 ms |
+| structuring | 37–200 ms |
+| embedding | 365–5,100 ms |
 | indexing | 20–200 ms |
-| **analyzing** (one Cohere call) | **14,000–137,000 ms** |
+| **analyzing** (one Cohere call) | **6,700–25,600 ms** |
 
-Analysis is **98–99%** of every document's processing time; everything else combined is under one second. Two consequences worth stating, because both contradict the obvious instinct:
+Analysis is still the dominant stage, so optimizing storage, chunking, batching or indexing cannot yield much — they are already sub-second. And **raising concurrency makes it worse**: two documents in parallel took the resume from 102s to 180s, because Cohere throttles per account, so parallel requests queue and each one's latency inflates.
 
-- Optimizing storage, chunking, batching or indexing cannot yield more than ~1%. They are already sub-second.
-- **Raising concurrency makes it worse.** Two documents in parallel took the resume from 102s to 180s and the project report from 60s to 135s, for a 5% improvement in total. Cohere throttles per account, so parallel requests queue and each one's latency inflates.
+What did work was changing which model runs the extraction. `harness/model-bench.harness.ts` puts the real extraction prompt through each candidate and validates every result against the real schema, so speed can never be bought with worse extractions:
 
-The same document also varies from 14s to 137s across runs for identical work, so this is provider-side queueing rather than anything in the prompt. An attempt to cut output tokens by bounding evidence-quote length was measured and **made totals worse**; it was reverted rather than kept on the strength of the theory.
+| model | 4 documents | resume throughput | quality |
+|---|---|---|---|
+| `command-r-08-2024` (was) | 157 s | 16 tok/s | 18 items, all grounded |
+| `command-a-03-2025` (now) | **53 s** | 56 tok/s | 17 items, all grounded |
+| `command-r7b-12-2024` | 35 s | 89 tok/s | **rejected — see below** |
 
-The fix is architectural rather than numerical, and it is implemented: upload stores the bytes and returns, and analysis happens in a background drain (see *Upload does not wait for analysis*). The model call is exactly as slow as it was — the user is simply no longer held behind it. Stage timings are recorded on every `StageRecord.ms` and surfaced on `IngestStats.timings` so this stays measurable rather than argued about.
+End to end that took the resume from **124.7 s to 26.2 s** and the internship letter from **51.1 s to 12.3 s**, for the same 23 and 7 entities respectively. `command-r7b` is faster still and is deliberately not used: on the project report every one of the five items it extracted failed the evidence grounding check, and on the resume it returned objects where the schema requires strings. Speed bought by inventing quotes is not speed. `COHERE_CHAT_MODEL` selects the model, so moving to a newer one is a config change.
+
+Two smaller costs went with it. An over-long evidence quote is now truncated instead of failing schema validation — one paragraph-length quote used to reject the whole extraction and buy a second full model call, and the truncated prefix is still verbatim and still grounding-checked. And the startup key diagnostic, a real chat call on every cold process, is now opt-in behind `COHERE_DIAGNOSTICS=1`.
+
+An earlier attempt to cut output tokens by *instructing* the model to bound its quote lengths was measured and **made totals worse**; it was reverted rather than kept on the strength of the theory.
+
+Latency still varies several-fold across runs for identical work, which is provider-side queueing. So the architectural fix stands and still matters: upload stores the bytes and returns, and analysis happens in a background drain (see *Upload does not wait for analysis*). Stage timings are recorded on every `StageRecord.ms` and surfaced on `IngestStats.timings` so this stays measurable rather than argued about.
 
 **Scanned-document quality.** OCR runs through Tesseract with sharp preprocessing. Low-resolution scans yield poor text, and the evidence rule then correctly rejects extractions it cannot ground — a failure that is visible rather than silent, but a failure.
 
