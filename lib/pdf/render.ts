@@ -340,19 +340,28 @@ function drawRuns(
     let x = startX;
     const y = doc.y;
     for (const word of line.words) {
-      if (!/^\s+$/.test(word.text)) {
-        doc
-          .font(word.font)
-          .fontSize(size)
-          .fillColor(word.link ? style.color.accent : opts.color)
-          .text(word.text, x, y, {
-            lineBreak: false,
-            continued: false,
-            ...(opts.characterSpacing ? { characterSpacing: opts.characterSpacing } : {}),
-          });
-        if (word.link) {
-          doc.link(x, y - 1, word.width, size + 2, word.link);
-        }
+      const isSpace = /^\s+$/.test(word.text);
+
+      // Whitespace is drawn, not merely stepped over.
+      //
+      // Because every word is positioned absolutely, skipping the space tokens
+      // still *looked* correct — the gap came from the x advance. But the
+      // content stream then held no space character anywhere, so extracting
+      // the text returned "PriyaNarayanan" and "BuiltinternalreportingtoolswithPython".
+      // An applicant tracking system reads a resume exactly that way, which
+      // made the ATS template the one most damaged by the omission.
+      doc
+        .font(word.font)
+        .fontSize(size)
+        .fillColor(word.link && !isSpace ? style.color.accent : opts.color)
+        .text(word.text, x, y, {
+          lineBreak: false,
+          continued: false,
+          ...(opts.characterSpacing ? { characterSpacing: opts.characterSpacing } : {}),
+        });
+
+      if (word.link && !isSpace) {
+        doc.link(x, y - 1, word.width, size + 2, word.link);
       }
       x += word.width;
     }
@@ -542,7 +551,11 @@ export async function renderMarkdownToPdf(
           .font(style.fonts.regular)
           .fontSize(style.size.body)
           .fillColor(style.color.muted)
-          .text(style.bullet, doc.page.margins.left + 2, bulletY, {
+          // The trailing space is deliberate: the marker and the item text are
+          // drawn at separate absolute positions, so without it the extracted
+          // text reads "•Built internal reporting tools" with the bullet
+          // fused to the first word.
+          .text(`${style.bullet} `, doc.page.margins.left + 2, bulletY, {
             width: indent,
             lineGap: style.lineGap,
             continued: false,

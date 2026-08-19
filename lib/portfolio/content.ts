@@ -16,6 +16,7 @@ import { z } from "zod";
 import { generate, hasKey, parseJSON } from "../cohere";
 import { verifyClaim } from "../resume/generate";
 import { buildTimeline, type TimelineEntry } from "../knowledge/profile";
+import { formatDateRange } from "../knowledge/normalize";
 import type { Entity, KnowledgeProfile, Relation } from "../knowledge/types";
 
 // ─── Shapes ──────────────────────────────────────────────────────────────────
@@ -86,11 +87,10 @@ export type PortfolioSection = (typeof PORTFOLIO_SECTIONS)[number];
 // ─── Item construction ───────────────────────────────────────────────────────
 
 function dateLabelOf(entity: Entity): string | undefined {
-  const d = entity.attributes.dates;
-  if (!d) return undefined;
-  const end = d.current ? "Present" : d.end;
-  if (d.start && end) return `${d.start} – ${end}`;
-  return d.start ?? end;
+  // The same formatter the resume uses — the portfolio previously printed the
+  // raw stored ISO value, so one engagement read "2024-06-03 – 2024-08-30"
+  // here and "Jun 2024 – Aug 2024" on the resume.
+  return formatDateRange(entity.attributes.dates);
 }
 
 function technologiesOf(entity: Entity, relations: Relation[], byId: Map<string, Entity>): string[] {
@@ -351,6 +351,29 @@ async function writeCopy(
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 /**
+ * A readable name for a link the extractor could not classify.
+ *
+ * "Link" is not a label, it is the absence of one — and a credential
+ * verification URL sitting in a portfolio hero beside "GitHub" and "LinkedIn"
+ * reading simply "Link" tells the reader nothing about where it goes. The host
+ * name is a fact about the URL, so using it invents nothing.
+ */
+export function labelForUrl(raw: string): string {
+  try {
+    const host = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname
+      .replace(/^www\./i, "")
+      .replace(/\.(com|org|net|io|ai|dev|co|edu)(\.[a-z]{2})?$/i, "");
+    if (!host) return "Link";
+    return host
+      .split(".")
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(" ");
+  } catch {
+    return "Link";
+  }
+}
+
+/**
  * Builds the portfolio's content from the knowledge profile.
  *
  * The `sections` argument mirrors the toggles already present in the portfolio
@@ -379,7 +402,7 @@ export async function buildPortfolioContent(
       l.subtype === "github" ? "GitHub"
       : l.subtype === "linkedin" ? "LinkedIn"
       : l.subtype === "portfolio" ? "Website"
-      : l.attributes.description ?? "Link",
+      : l.attributes.description ?? labelForUrl(l.attributes.url ?? l.name),
     url: l.attributes.url ?? l.name,
     kind: l.subtype ?? "other",
   }));

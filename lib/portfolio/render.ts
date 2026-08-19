@@ -390,7 +390,7 @@ export function renderPortfolioHTML(content: PortfolioContent): string {
 
   ${content.about ? section("about", "About", "Background", `<div class="about"><p>${esc(content.about)}</p></div>`) : ""}
 
-  ${section("skills", "Expertise", "Skills &amp; Technologies", skillsBody)}
+  ${section("skills", "Expertise", "Skills & Technologies", skillsBody)}
 
   ${section("projects", "Work", "Projects", content.projects.length ? `<div class="grid">${content.projects.map(projectCard).join("")}</div>` : "")}
 
