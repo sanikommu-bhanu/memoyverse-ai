@@ -1,5 +1,28 @@
 // ─── 1. Client Initialization ───────────────────────────────────────────────
 const KEY = process.env.COHERE_API_KEY || "";
+
+/**
+ * Which chat model serves every generation call.
+ *
+ * Analysis is 92-97% of an upload and is a single chat call, so its cost is
+ * this model's generation speed times the tokens it emits — which makes this
+ * constant worth more than every other optimization in the pipeline combined.
+ * Measured over the real extraction prompt and fixtures
+ * (harness/model-bench.harness.ts, four documents):
+ *
+ *   command-r-08-2024     157s total    16 tok/s on the resume   baseline
+ *   command-a-03-2025      53s total    56 tok/s   same items, none ungrounded
+ *   command-r7b-12-2024    35s total    89 tok/s   BUT see below
+ *
+ * command-r7b is the fastest and is deliberately not chosen: on the project
+ * report fixture all five of the items it extracted failed the evidence
+ * grounding check, and on the resume it returned objects where the schema
+ * requires strings. Speed bought by inventing quotes is not speed, it is the
+ * one failure this system exists to prevent.
+ *
+ * Overridable so a deployment can move to a newer model without a code change.
+ */
+const CHAT_MODEL = process.env.COHERE_CHAT_MODEL || "command-a-03-2025";
 export const hasKey = () => Boolean(KEY && KEY.trim().length > 0);
 import { isOllamaAvailable, ollamaEmbed, ollamaGenerate } from "./ollama";
 
@@ -18,8 +41,15 @@ if (typeof process !== "undefined" && !process.env.__COHERE_DIAGNOSTICS_RUN) {
     console.warn("[Startup Warning] Missing environment variables. Some features will fall back to local mode or fail:", missing.join(", "));
   }
 
-  // Diagnostic check
+  // Diagnostic check.
+  //
+  // Off unless asked for, because it is a real chat call made on every cold
+  // process, outside the throttle queue, against the same per-account chat
+  // budget as the analysis it is about to compete with. On serverless that is
+  // one wasted request per cold start for information the first genuine call
+  // reports anyway.
   const checkCohereKey = async () => {
+    if (process.env.COHERE_DIAGNOSTICS !== "1") return;
     if (!hasKey()) {
       console.warn("[Cohere Diagnostic] No key provided.");
       return;
@@ -34,7 +64,7 @@ if (typeof process !== "undefined" && !process.env.__COHERE_DIAGNOSTICS_RUN) {
           "Accept": "application/json"
         },
         body: JSON.stringify({
-          model: "command-r-08-2024",
+          model: CHAT_MODEL,
           messages: [{ role: "user", content: "Hi" }],
           max_tokens: 1
         })
@@ -332,7 +362,7 @@ export async function generate(
         "Accept": "application/json"
       },
       body: JSON.stringify({
-        model: "command-r-08-2024",
+        model: CHAT_MODEL,
         messages: [{ role: "user", content: prompt }],
         max_tokens: maxTokens,
         temperature: 0.1,
@@ -383,7 +413,7 @@ export async function* generateStream(prompt: string, maxTokens = 800): AsyncGen
       "Accept": "application/json",
     },
     body: JSON.stringify({
-      model: "command-r-08-2024",
+      model: CHAT_MODEL,
       messages: [{ role: "user", content: prompt }],
       max_tokens: maxTokens,
       temperature: 0.1,
