@@ -7,7 +7,7 @@
  * they disagreed with each other, and a skill that appeared on the insights
  * page could be missing from the resume. One builder, one answer.
  */
-import { dateSortValue } from "./normalize";
+import { dateSortValue, formatDateRange } from "./normalize";
 import { listDocuments, listEntities, listRelations, getUserProfile } from "./store";
 import type {
   Entity,
@@ -127,58 +127,97 @@ export interface TimelineEntry {
   sources: { docId: string; docTitle: string }[];
 }
 
-/** Human-readable date range for display. */
+/**
+ * Human-readable date range for display, plus the raw year the timeline groups
+ * and sorts by.
+ *
+ * The label goes through the shared formatter so a milestone reads the same
+ * here as it does on the resume and the portfolio; the year is taken from the
+ * stored ISO value, because grouping must not depend on how a date is spelled.
+ */
 function dateLabel(entity: Entity): { label: string; year: string; sort: number } {
   const d = entity.attributes.dates;
-  const start = d?.start;
-  const end = d?.current ? "Present" : d?.end;
   const sort = entityRecency(entity);
-  const year = (end && end !== "Present" ? end : start)?.slice(0, 4) ?? "";
-
-  if (start && end) return { label: `${start} – ${end}`, year: year || start.slice(0, 4), sort };
-  if (start) return { label: start, year: start.slice(0, 4), sort };
-  if (end) return { label: end, year: year, sort };
-  return { label: "", year: "", sort };
+  const end = d?.current ? "Present" : d?.end;
+  const year = (end && end !== "Present" ? end : d?.start)?.slice(0, 4) ?? "";
+  return { label: formatDateRange(d) ?? "", year, sort };
 }
 
 /**
- * Builds the career timeline from dated entities.
+ * Every entity the Journey is responsible for showing, dated or not.
  *
- * Only entities that actually carry a date appear. An undated certificate is
- * real knowledge and shows up everywhere else in the app, but placing it on a
- * timeline would require inventing a position for it.
+ * Kept in one place because the two lists must be built from the same source
+ * set — the bug this replaced came from deriving "what is missing" separately
+ * from "what is shown", and the two answers disagreed.
  */
-export function buildTimeline(kp: KnowledgeProfile): TimelineEntry[] {
-  const source: Entity[] = [
-    ...kp.experience,
-    ...kp.internships,
-    ...kp.education,
-    ...kp.certifications,
-    ...kp.projects,
-    ...kp.achievements,
-  ];
+const JOURNEY_SOURCE = (kp: KnowledgeProfile): Entity[] => [
+  ...kp.experience,
+  ...kp.internships,
+  ...kp.education,
+  ...kp.certifications,
+  ...kp.projects,
+  ...kp.achievements,
+];
 
-  const entries: TimelineEntry[] = [];
-  for (const e of source) {
+/** Converts one entity into its display row. */
+function toEntry(e: Entity, label: string, year: string, sort: number): TimelineEntry {
+  return {
+    id: e.id,
+    entityId: e.id,
+    type: e.type,
+    ...(e.subtype ? { subtype: e.subtype } : {}),
+    title: e.attributes.title ?? e.name,
+    ...(e.attributes.organization || e.attributes.issuer || e.attributes.awardedBy
+      ? { subtitle: e.attributes.organization ?? e.attributes.issuer ?? e.attributes.awardedBy }
+      : {}),
+    dateLabel: label,
+    year,
+    sortValue: sort,
+    sources: [...new Map(e.sources.map((s) => [s.docId, { docId: s.docId, docTitle: s.docTitle }])).values()],
+  };
+}
+
+/**
+ * Splits everything the Journey should show into what can be placed on a
+ * timeline and what cannot.
+ *
+ * Both halves are real knowledge. An undated certificate is not a lesser fact
+ * than a dated one — it is the same fact with one field missing — so it is
+ * returned for display rather than dropped, and no date is invented for it.
+ *
+ * This exists because the page previously worked out its "not on the timeline"
+ * list from *documents* whose id was absent from the timeline. A resume that
+ * yielded even one dated entity counted as placed, so every undated project
+ * and certificate extracted from that same resume appeared nowhere at all —
+ * and resumes routinely list projects without dates. Splitting at the entity
+ * level is what makes it impossible for an extracted fact to go missing.
+ */
+export function buildJourney(kp: KnowledgeProfile): {
+  dated: TimelineEntry[];
+  undated: TimelineEntry[];
+} {
+  const dated: TimelineEntry[] = [];
+  const undated: TimelineEntry[] = [];
+
+  for (const e of JOURNEY_SOURCE(kp)) {
     const { label, year, sort } = dateLabel(e);
-    if (!label) continue;
-    entries.push({
-      id: e.id,
-      entityId: e.id,
-      type: e.type,
-      ...(e.subtype ? { subtype: e.subtype } : {}),
-      title: e.attributes.title ?? e.name,
-      ...(e.attributes.organization || e.attributes.issuer || e.attributes.awardedBy
-        ? { subtitle: e.attributes.organization ?? e.attributes.issuer ?? e.attributes.awardedBy }
-        : {}),
-      dateLabel: label,
-      year,
-      sortValue: sort,
-      sources: [...new Map(e.sources.map((s) => [s.docId, { docId: s.docId, docTitle: s.docTitle }])).values()],
-    });
+    if (label) dated.push(toEntry(e, label, year, sort));
+    else undated.push(toEntry(e, "", "", sort));
   }
 
-  return entries.sort((a, b) => b.sortValue - a.sortValue);
+  dated.sort((a, b) => b.sortValue - a.sortValue);
+  // No date means no chronology, so order by evidence strength instead: the
+  // thing the most documents attest to is the thing worth reading first.
+  undated.sort((a, b) => b.sortValue - a.sortValue || a.title.localeCompare(b.title));
+  return { dated, undated };
+}
+
+/**
+ * The dated half of {@link buildJourney}, for callers that can only place
+ * things chronologically (the portfolio's journey strip).
+ */
+export function buildTimeline(kp: KnowledgeProfile): TimelineEntry[] {
+  return buildJourney(kp).dated;
 }
 
 export interface GraphNode {

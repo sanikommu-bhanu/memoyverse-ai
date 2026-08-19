@@ -239,12 +239,43 @@ export async function exchangeCode(
 }
 
 // GitHub API helpers
+/**
+ * Calls the GitHub API and fails with something a user can act on.
+ *
+ * A bare `GitHub 403` cannot be distinguished from a rate limit, a revoked
+ * token or a repository the granted scope does not cover — and the import
+ * route decides what to tell the user from this message, so collapsing all
+ * three into a status code made an honest error impossible to write.
+ */
 export async function githubFetch(path: string, token: string) {
   const r = await fetch(`${OAUTH.github.apiBase}${path}`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
   });
-  if (!r.ok) throw new Error(`GitHub ${r.status}`);
-  return r.json();
+  if (r.ok) return r.json();
+
+  // GitHub signals a rate limit as 403/429 with the remaining count at zero,
+  // and includes the reset time — which is the one thing worth telling a user.
+  const remaining = r.headers.get("x-ratelimit-remaining");
+  if ((r.status === 403 || r.status === 429) && remaining === "0") {
+    const reset = Number(r.headers.get("x-ratelimit-reset"));
+    const waitMin = Number.isFinite(reset) ? Math.max(1, Math.ceil((reset * 1000 - Date.now()) / 60_000)) : null;
+    throw new Error(
+      `GitHub rate limit reached${waitMin ? ` — try again in about ${waitMin} minute${waitMin === 1 ? "" : "s"}` : ""} (429).`,
+    );
+  }
+
+  let detail = "";
+  try {
+    const body = (await r.json()) as { message?: string };
+    if (body?.message) detail = ` — ${body.message}`;
+  } catch {
+    /* GitHub does not always return JSON on an error */
+  }
+  throw new Error(`GitHub ${r.status}${detail}`);
 }
 
 // Google Drive API helpers

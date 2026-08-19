@@ -23,6 +23,7 @@ import { resolveUidLimited, isUidError } from "./authGuard";
 import {
   OAUTH,
   buildAuthUrl,
+  getRedirectUri,
   exchangeCode,
   signState,
   verifyState,
@@ -50,6 +51,63 @@ const ENV_HINT: Record<Provider, string> = {
 
 // ─── Start ───────────────────────────────────────────────────────────────────
 
+/**
+ * Catches the redirect URI pointing somewhere the app is not.
+ *
+ * The consent screen sends the browser to whatever `redirect_uri` we ask for.
+ * If that origin is not this app, the callback never runs: no code is
+ * exchanged, no token is stored, and the user is left looking at a GitHub
+ * error page or a dead port with no idea why "Connect" did nothing. It is a
+ * configuration mistake that produces no application error at all, which is
+ * what makes it worth a check here.
+ *
+ * Only the unambiguous case is treated as fatal — a localhost callback whose
+ * port is not the port serving this request. A production deployment behind a
+ * custom domain legitimately sees the request arrive on one host while the
+ * registered callback names another, so that case is a warning, not a block.
+ */
+function redirectUriMismatch(req: NextRequest, provider: Provider): string | null {
+  let configured: URL;
+  try {
+    configured = new URL(getRedirectUri(provider));
+  } catch {
+    return null;
+  }
+
+  const forwardedHost = req.headers.get("x-forwarded-host");
+  const host = forwardedHost ?? req.headers.get("host");
+  if (!host) return null;
+  const proto = req.headers.get("x-forwarded-proto") ?? (host.startsWith("localhost") ? "http" : "https");
+
+  let actual: URL;
+  try {
+    actual = new URL(`${proto}://${host}`);
+  } catch {
+    return null;
+  }
+
+  if (configured.origin === actual.origin) return null;
+
+  const bothLocal =
+    ["localhost", "127.0.0.1"].includes(configured.hostname) &&
+    ["localhost", "127.0.0.1"].includes(actual.hostname);
+
+  if (bothLocal) {
+    return (
+      `${LABELS[provider]} cannot connect: the callback is configured as ${configured.origin} ` +
+      `but this app is running on ${actual.origin}. The consent screen would send the browser ` +
+      `to a port nothing is serving. Set NEXT_PUBLIC_APP_URL=${actual.origin} (and register ` +
+      `${actual.origin}/api/auth/${provider}/callback on the ${LABELS[provider]} app).`
+    );
+  }
+
+  console.warn(
+    `[OAuth] ${provider} callback origin ${configured.origin} differs from the request origin ` +
+      `${actual.origin}. This is correct only if ${configured.origin} is the app's public URL.`,
+  );
+  return null;
+}
+
 export async function startConnect(req: NextRequest, provider: Provider): Promise<NextResponse> {
   const uidOrError = await resolveUidLimited(req, `oauth_start_${provider}`, 20, 10 * 60_000);
   if (isUidError(uidOrError)) return uidOrError;
@@ -61,6 +119,9 @@ export async function startConnect(req: NextRequest, provider: Provider): Promis
       { status: 400 },
     );
   }
+
+  const misconfigured = redirectUriMismatch(req, provider);
+  if (misconfigured) return NextResponse.json({ error: misconfigured, setup: true }, { status: 400 });
 
   let url: string;
   try {
