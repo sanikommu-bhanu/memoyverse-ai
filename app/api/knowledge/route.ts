@@ -11,7 +11,7 @@
  */
 import { NextRequest, NextResponse } from "next/server";
 import { resolveUid, isUidError } from "@/lib/authGuard";
-import { buildGraphView, buildKnowledgeProfile, buildTimeline } from "@/lib/knowledge/profile";
+import { buildGraphView, buildJourney, buildKnowledgeProfile } from "@/lib/knowledge/profile";
 import { listEntities, listRelations } from "@/lib/knowledge/store";
 import { toClientEntity } from "@/lib/knowledge/present";
 import type { Entity } from "@/lib/knowledge/types";
@@ -79,7 +79,13 @@ export async function GET(req: NextRequest) {
     }
 
     if (view === "timeline") {
-      return NextResponse.json({ timeline: buildTimeline(kp) });
+      // Both halves are returned: `undated` is entities the extractor found
+      // but that carry no date, which the client must still show. Working
+      // that list out client-side from documents missing off the timeline
+      // silently lost every undated item that shared a document with a dated
+      // one. See buildJourney.
+      const { dated, undated } = buildJourney(kp);
+      return NextResponse.json({ timeline: dated, undated });
     }
 
     // ─── Default: the structured profile ─────────────────────────────────────

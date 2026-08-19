@@ -31,8 +31,16 @@ export async function POST(req: NextRequest) {
     plan = await planGithubImport(token);
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
-    // A 401 here means the stored token has been revoked or expired.
-    const status = /401|403/.test(message) ? 401 : 502;
+
+    // Rate limiting is temporary and self-resolving, so it must not be reported
+    // as a broken connection — telling the user to reconnect would be wrong
+    // advice that also costs them their token.
+    if (/rate limit/i.test(message)) {
+      return NextResponse.json({ error: message }, { status: 429 });
+    }
+    // A 401 (or a 403 that is not a rate limit) means the stored token has been
+    // revoked, expired, or never carried the scope this import needs.
+    const status = /\b(401|403)\b/.test(message) ? 401 : 502;
     return NextResponse.json(
       {
         error:

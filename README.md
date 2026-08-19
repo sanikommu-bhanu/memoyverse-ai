@@ -434,6 +434,8 @@ npm run dev              # http://localhost:3000
 |---|---|
 | `npx vitest run --config harness/vitest.harness.config.ts` | Ingest fixtures → generate a resume → render all four PDF templates |
 | `npx vitest run --config harness/vitest.profile.config.ts` | Per-stage timing breakdown, plus portfolio/graph/insights/isolation |
+| `npx vitest run --config harness/vitest.profile.config.ts harness/journey.harness.ts` | Ingests the fixtures and reports, per entity, whether it reached the Journey and why not |
+| `npx vitest run --config harness/vitest.profile.config.ts harness/rag.harness.ts` | Asks real questions of two seeded users; prints each answer, its sources and its grounding verdict, and fails on cross-user leakage |
 | `npx vitest run --config harness/vitest.bench.config.ts` | Times the real extraction prompt on each candidate Cohere model and validates each result against the schema |
 | `npx vitest run --config harness/vitest.profile.config.ts harness/url.harness.ts` | Live URL fetches (GitHub API, HTML, redirects, 404) and the SSRF guard |
 | `node harness/inspect-pdf.js` | Parse generated PDFs back out and report page count, extractable text and layout defects |
@@ -477,7 +479,9 @@ All optional — a provider without credentials shows as **disconnected** in Set
 | LinkedIn | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` | `openid profile email` |
 | OneDrive | `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET`, `MICROSOFT_TENANT_ID` | `Files.Read User.Read` |
 
-Set `NEXT_PUBLIC_APP_URL` so OAuth redirect URIs resolve correctly. Each provider's callback is `{APP_URL}/api/auth/{provider}/callback`.
+Set `NEXT_PUBLIC_APP_URL` to the origin the app is actually served from. Each provider's callback is `{APP_URL}/api/auth/{provider}/callback`, and that exact URL must also be registered on the provider's app.
+
+This is the single most common reason a connection silently fails to happen. The consent screen sends the browser to whatever `redirect_uri` we ask for, so if `NEXT_PUBLIC_APP_URL` names a port the app is not serving — `http://localhost:4000` while `next dev` is on `3000` — the callback never runs, no code is exchanged, and nothing is stored. Nothing throws, because from the server's point of view the user simply never came back. `startConnect` therefore refuses to begin when the configured callback is a localhost origin whose port is not the one serving the request, and says which two origins disagree instead of handing the user a dead redirect.
 
 `CRON_SECRET` authorizes the background-processing sweep at `GET /api/jobs/drain`. Set it in production; Vercel Cron sends it as a bearer token. Without it the sweep is disabled and processing relies on the client's own drain call.
 
