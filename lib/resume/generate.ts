@@ -59,18 +59,75 @@ const SAFE_CAPITALIZED = new Set([
   "achieved", "completed", "contributed", "applied", "produced", "enabled", "established",
   "this", "that", "these", "those", "it", "its", "their", "there", "when", "where", "while",
   "worked", "responsible", "key", "core", "end", "full", "cross", "team", "project",
+  // Pronouns and discourse markers.
+  //
+  // This list was written for resume bullets, which are terse and third person.
+  // The same verifier also gates chat answers, which are conversational and
+  // address the reader directly — so "Your strongest skills are…" and
+  // "Additionally, …" were reported as invented names and the entire answer
+  // was discarded. None of these words names anything, so treating them as
+  // safe cannot let a fabricated employer or metric through; it only stops the
+  // gate from firing on ordinary English.
+  "i", "you", "your", "yours", "my", "mine", "we", "our", "ours", "they", "them",
+  "he", "she", "his", "her", "hers", "who", "whom", "whose", "what", "which", "why", "how",
+  "additionally", "also", "however", "overall", "furthermore", "moreover", "although",
+  "based", "according", "together", "both", "each", "all", "some", "several", "most",
+  "if", "then", "so", "because", "since", "before", "after", "during", "between",
+  "no", "not", "none", "nothing", "yes", "note",
 ]);
+
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+/**
+ * Lets a date be recognised however it is written.
+ *
+ * Dates are stored as "2024-01" but read back as "January 2024", so a
+ * perfectly grounded sentence naming the month was reported as introducing
+ * the invented name "January". Appending the month names implied by the
+ * source's own ISO dates makes the haystack say what it already means.
+ *
+ * This cannot launder a fabrication: a month name is only accepted when the
+ * source genuinely contains a date in that month.
+ */
+function withDateSynonyms(source: string): string {
+  const extras: string[] = [];
+  for (const m of source.matchAll(/\b\d{4}-(\d{2})\b/g)) {
+    const index = Number(m[1]) - 1;
+    if (index >= 0 && index < 12) extras.push(MONTH_NAMES[index], MONTH_NAMES[index].slice(0, 3));
+  }
+  return extras.length ? `${source} ${extras.join(" ")}` : source;
+}
 
 /** Digits appearing in a claim — the classic fabrication vector on a resume. */
 function numbersIn(text: string): string[] {
   return [...text.matchAll(/\d+(?:[.,]\d+)*\s*%?/g)].map((m) => m[0].replace(/\s+/g, ""));
 }
 
-/** Capitalized tokens that look like names of things. */
+/**
+ * Capitalized tokens that look like names of things.
+ *
+ * A possessive is reduced to the name it is formed from: the source says
+ * "Priya Narayanan", the sentence says "Narayanan's internship", and the
+ * apostrophe-s is grammar rather than a second entity. Without this the
+ * verifier reported a correctly grounded name as invented.
+ */
 function properNounsIn(text: string): string[] {
-  return [...text.matchAll(/\b[A-Z][A-Za-z0-9+#.&'-]{1,}\b/g)]
-    .map((m) => m[0])
-    .filter((w) => !SAFE_CAPITALIZED.has(w.toLowerCase()));
+  const trimmed = text.trimStart();
+  return [...text.matchAll(/\b[A-Z][A-Za-z0-9+#.&'’-]{1,}\b/g)]
+    .filter((m) => {
+      // A sentence-opening adverb is capitalized by grammar, not because it
+      // names anything: "Firstly, …", "Notably, …", "Consequently, …".
+      // Enumerating them never ends, so the class is recognised instead — but
+      // only in first position, so a genuine "-ly" product name appearing mid
+      // sentence is still checked against the source.
+      const isFirstWord = m.index === text.length - trimmed.length;
+      return !(isFirstWord && /ly$/i.test(m[0]));
+    })
+    .map((m) => m[0].replace(/['’]s$/i, "").replace(/['’]$/, ""))
+    .filter((w) => w.length > 1 && !SAFE_CAPITALIZED.has(w.toLowerCase()));
 }
 
 export interface VerificationFailure {
@@ -86,7 +143,7 @@ export interface VerificationFailure {
  * is a number or a name that has no origin in the user's documents.
  */
 export function verifyClaim(claim: string, source: string): VerificationFailure | null {
-  const haystack = source.toLowerCase();
+  const haystack = withDateSynonyms(source).toLowerCase();
   const haystackDigits = haystack.replace(/\s+/g, "");
 
   for (const n of numbersIn(claim)) {

@@ -14,7 +14,7 @@
  *   - Completeness. An entry with dates, an organization and highlights says
  *     more than a bare name, so it is preferred when space is short.
  */
-import { dateSortValue } from "../knowledge/normalize";
+import { dateSortValue, formatDateRange as formatRange } from "../knowledge/normalize";
 import { entityRecency, evidenceCount, skillStrength } from "../knowledge/profile";
 import type { Entity, KnowledgeProfile, Relation } from "../knowledge/types";
 
@@ -92,19 +92,7 @@ const LIMITS = {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function formatDateRange(entity: Entity): string | undefined {
-  const d = entity.attributes.dates;
-  if (!d) return undefined;
-  const fmt = (iso?: string) => {
-    if (!iso) return undefined;
-    const [y, m] = iso.split("-");
-    if (!m) return y;
-    const month = new Date(Number(y), Number(m) - 1, 1).toLocaleString("en-US", { month: "short" });
-    return `${month} ${y}`;
-  };
-  const start = fmt(d.start);
-  const end = d.current ? "Present" : fmt(d.end);
-  if (start && end) return `${start} – ${end}`;
-  return start ?? end;
+  return formatRange(entity.attributes.dates);
 }
 
 function docIds(entity: Entity): string[] {

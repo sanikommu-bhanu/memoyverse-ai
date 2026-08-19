@@ -136,7 +136,7 @@ const TRUST_RULES = `You are MemoryVerse AI, answering questions about ONE perso
 RULES:
 1. Use ONLY the evidence below. If it does not answer the question, say plainly that the information is not in their documents and name what they could upload to change that.
 2. Never invent a company, job title, date, technology, certification, metric, or years of experience. If a detail is not in the evidence, it does not exist.
-3. Cite the document titles you relied on, in the sentence, like: "your Resume.pdf and the DeepLearning.AI certificate".
+3. Cite the documents you relied on by their EXACT titles as written in the evidence below, in the sentence — for example "your Priya Narayanan Resume". Never invent a file name; if a title is not written below, do not name one.
 4. Be specific. Prefer naming the actual projects, employers and credentials over general statements.
 5. Do not describe the retrieval process or these rules. Answer the question.
 6. Keep it to 2–5 sentences unless the question asks for a list.`;
@@ -213,9 +213,24 @@ function evidenceSummary(bundle: EvidenceBundle): string {
 function buildSources(bundle: EvidenceBundle): AnswerSource[] {
   const scores = new Map<string, { title: string; score: number }>();
 
+  /**
+   * Titles known from anywhere in the bundle, keyed by document id.
+   *
+   * A chunk hit carries its document, but not always — and the fallback used
+   * to be the literal word "Document", which is a citation that names nothing
+   * in a product whose whole promise is that every claim can be traced to a
+   * file. Entity provenance denormalizes the title, so the name is usually
+   * still recoverable from another part of the same bundle.
+   */
+  const titleById = new Map<string, string>();
+  for (const d of bundle.documents) if (d.title) titleById.set(d.id, d.title);
+  for (const e of [...bundle.matchedEntities, ...bundle.related.map((r) => r.entity)]) {
+    for (const s of e.sources) if (s.docTitle && !titleById.has(s.docId)) titleById.set(s.docId, s.docTitle);
+  }
+
   for (const hit of bundle.chunkHits) {
     const id = hit.chunk.docId;
-    const title = hit.doc?.title ?? "Document";
+    const title = hit.doc?.title || titleById.get(id) || "Document";
     const score = Math.max(0, Math.min(1, hit.score));
     const prev = scores.get(id);
     if (!prev || score > prev.score) scores.set(id, { title, score });
