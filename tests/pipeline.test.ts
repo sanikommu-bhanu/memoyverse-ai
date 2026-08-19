@@ -19,7 +19,7 @@ import {
   putEntities,
   getUserProfile,
 } from "@/lib/knowledge/store";
-import { buildKnowledgeProfile, buildTimeline, evidenceCount } from "@/lib/knowledge/profile";
+import { buildJourney, buildKnowledgeProfile, buildTimeline, evidenceCount } from "@/lib/knowledge/profile";
 import { GraphBuilder, makeProvenance } from "@/lib/knowledge/merge";
 import { applyExtraction } from "@/lib/knowledge/apply";
 import { heuristicExtract } from "@/lib/knowledge/extract";
@@ -512,7 +512,11 @@ describe("profile and timeline derivation", () => {
     expect(timeline).toHaveLength(2);
     // Reverse chronological: the internship (Aug 2024) precedes the March cert.
     expect(timeline[0].title).toBe("Software Engineering Intern");
-    expect(timeline[0].dateLabel).toBe("2024-06 – 2024-08");
+    // Formatted for a reader, not echoed as stored. The same entity renders
+    // identically on the resume and the portfolio, which is the point.
+    expect(timeline[0].dateLabel).toBe("Jun 2024 – Aug 2024");
+    // Grouping still uses the stored year, not the rendered spelling.
+    expect(timeline[0].year).toBe("2024");
     expect(timeline[0].sources[0].docTitle).toBe("Internship Letter");
   });
 
@@ -524,7 +528,115 @@ describe("profile and timeline derivation", () => {
 
     const kp = await buildKnowledgeProfile(UID);
     expect(kp.certifications).toHaveLength(1);
+    // Still absent from the *dated* timeline — no date is ever invented …
     expect(buildTimeline(kp)).toHaveLength(0);
+    // … but it must be returned for display rather than lost.
+    const journey = buildJourney(kp);
+    expect(journey.dated).toHaveLength(0);
+    expect(journey.undated.map((e) => e.title)).toEqual(["Undated Certificate"]);
+  });
+});
+
+/**
+ * Regression cover for the Journey data-loss bug.
+ *
+ * The page used to derive "what is missing from the timeline" from documents
+ * rather than entities, so a document that produced even one dated entity was
+ * counted as fully placed — and every undated entity extracted from that same
+ * document appeared nowhere in the app's timeline view. A resume listing
+ * projects without dates hit this on the most common upload there is.
+ */
+describe("journey never drops an extracted entity", () => {
+  it("keeps an undated project visible alongside a dated certification from the SAME document", async () => {
+    const builder = new GraphBuilder();
+    // One document, one dated entity and one undated entity — the exact shape
+    // that used to make the undated one vanish.
+    const prov = makeProvenance({
+      docId: "docA", docTitle: "Priya Resume", sourceType: "upload", confidence: 90,
+    });
+    builder.upsert({
+      type: "certification", name: "Advanced Python Programming",
+      attributes: { issuer: "DataCamp", dates: { start: "2024-03" } },
+      provenance: prov,
+    });
+    builder.upsert({
+      type: "project", name: "Campus Bus Tracker",
+      attributes: { title: "Campus Bus Tracker" },
+      provenance: prov,
+    });
+    await putEntities(UID, builder.changedEntities());
+
+    const journey = buildJourney(await buildKnowledgeProfile(UID));
+    expect(journey.dated.map((e) => e.title)).toEqual(["Advanced Python Programming"]);
+    expect(journey.undated.map((e) => e.title)).toEqual(["Campus Bus Tracker"]);
+
+    // The undated entry still carries its provenance, so the UI can link back.
+    expect(journey.undated[0].sources[0].docId).toBe("docA");
+    expect(journey.undated[0].dateLabel).toBe("");
+  });
+
+  it("shows an undated project from a document with nothing dated at all", async () => {
+    const builder = new GraphBuilder();
+    const prov = makeProvenance({
+      docId: "docB", docTitle: "Project Report", sourceType: "upload", confidence: 85,
+    });
+    builder.upsert({
+      type: "project", name: "Crop Disease Detector",
+      attributes: { title: "Crop Disease Detector" },
+      provenance: prov,
+    });
+    await putEntities(UID, builder.changedEntities());
+
+    const journey = buildJourney(await buildKnowledgeProfile(UID));
+    expect(journey.dated).toHaveLength(0);
+    expect(journey.undated.map((e) => e.title)).toEqual(["Crop Disease Detector"]);
+  });
+
+  it("shows an undated certification", async () => {
+    const builder = new GraphBuilder();
+    const prov = makeProvenance({
+      docId: "docC", docTitle: "Certificate", sourceType: "upload", confidence: 85,
+    });
+    builder.upsert({
+      type: "certification", name: "Machine Learning Specialization",
+      attributes: { issuer: "Coursera" },
+      provenance: prov,
+    });
+    await putEntities(UID, builder.changedEntities());
+
+    const journey = buildJourney(await buildKnowledgeProfile(UID));
+    expect(journey.dated).toHaveLength(0);
+    expect(journey.undated.map((e) => e.title)).toEqual(["Machine Learning Specialization"]);
+    expect(journey.undated[0].subtitle).toBe("Coursera");
+  });
+
+  it("accounts for every dateable entity — nothing is silently dropped", async () => {
+    const builder = new GraphBuilder();
+    const prov = makeProvenance({ docId: "docD", docTitle: "Mixed", sourceType: "upload", confidence: 80 });
+    builder.upsert({
+      type: "experience", subtype: "internship", name: "Intern at Nexora",
+      attributes: { title: "Intern", organization: "Nexora", dates: { start: "2024-06", end: "2024-08" } },
+      provenance: prov,
+    });
+    builder.upsert({ type: "project", name: "Undated Project One", provenance: prov });
+    builder.upsert({ type: "project", name: "Undated Project Two", provenance: prov });
+    builder.upsert({ type: "certification", name: "Undated Cert", provenance: prov });
+    builder.upsert({
+      type: "education", name: "B.E. Computer Science",
+      attributes: { dates: { start: "2021", end: "2025" } }, provenance: prov,
+    });
+    await putEntities(UID, builder.changedEntities());
+
+    const kp = await buildKnowledgeProfile(UID);
+    const journey = buildJourney(kp);
+    const dateable =
+      kp.experience.length + kp.internships.length + kp.education.length +
+      kp.certifications.length + kp.projects.length + kp.achievements.length;
+
+    expect(dateable).toBe(5);
+    expect(journey.dated.length + journey.undated.length).toBe(dateable);
+    expect(journey.dated).toHaveLength(2);
+    expect(journey.undated).toHaveLength(3);
   });
 });
 
