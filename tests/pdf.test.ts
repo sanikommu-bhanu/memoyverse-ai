@@ -133,6 +133,33 @@ describe("renderMarkdownToPdf", () => {
     expect(validatePdfBuffer(buf).ok).toBe(true);
   }, 60_000);
 
+  /**
+   * The ATS test that actually matters.
+   *
+   * Every word is positioned absolutely, so a PDF can look perfect while
+   * containing no space characters at all — the gaps being pure geometry. It
+   * renders identically and reads back as "PriyaNarayanan" and
+   * "BuiltaningestionserviceinPython". An applicant tracking system parses a
+   * resume exactly the way this test does, so a visual check would never have
+   * caught it.
+   */
+  it("emits real space characters so extracted text is readable, not run together", async () => {
+    const pdfParse = (await import("pdf-parse")).default;
+    for (const template of Object.keys(TEMPLATES)) {
+      const buf = await renderMarkdownToPdf(SAMPLE, { template, title: "Resume" });
+      const { text } = await pdfParse(buf);
+
+      expect(text, template).toMatch(/Aditi Sharma/);
+      expect(text, template).toMatch(/Software Engineering Intern/);
+      expect(text, template).toMatch(/Built an ingestion service/);
+      // The bullet marker must not fuse to the first word of its item.
+      expect(text, template).not.toMatch(/[•–-]\S*Built/);
+      // A page of prose with no spaces is the exact failure being guarded.
+      const spaces = (text.match(/ /g) ?? []).length;
+      expect(spaces, `${template} had ${spaces} spaces`).toBeGreaterThan(80);
+    }
+  }, 60_000);
+
   it("refuses to render empty content rather than emitting a blank file", async () => {
     await expect(renderMarkdownToPdf("   ")).rejects.toThrow(/no content/i);
   });

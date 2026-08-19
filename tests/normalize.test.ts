@@ -9,6 +9,7 @@ import {
   looseKey,
   nameSimilarity,
   normalizeDate,
+  formatDateRange,
 } from "@/lib/knowledge/normalize";
 
 describe("canonicalizeSkill", () => {
@@ -18,6 +19,28 @@ describe("canonicalizeSkill", () => {
     const keys = new Set(variants.map((v) => canonicalizeSkill(v).key));
     expect(keys.size).toBe(1);
     expect([...keys][0]).toBe("python");
+  });
+
+  it("gives a technology one professional spelling whatever the model typed", () => {
+    // The model writes the same technology three ways across three documents.
+    // Only a name that already looks deliberately cased survives untouched, so
+    // without a canonical entry "javascript" reached the resume as
+    // "Javascript" — which is simply wrong on a professional document.
+    for (const [variants, expected] of [
+      [["javascript", "Javascript", "JavaScript", "JAVASCRIPT", "js"], "JavaScript"],
+      [["opencv", "OpenCV", "Opencv", "OPENCV"], "OpenCV"],
+      [["numpy", "NumPy", "Numpy"], "NumPy"],
+      [["postgresql", "PostgreSQL", "postgres"], "PostgreSQL"],
+      [["github", "GitHub", "Github"], "GitHub"],
+      [["graphql", "GraphQL", "Graphql"], "GraphQL"],
+      [["typescript", "TypeScript", "Typescript", "ts"], "TypeScript"],
+    ] as [string[], string][]) {
+      for (const v of variants) {
+        expect(canonicalizeSkill(v).display, v).toBe(expected);
+      }
+      // And all of them must still resolve to one entity, not seven.
+      expect(new Set(variants.map((v) => canonicalizeSkill(v).key)).size).toBe(1);
+    }
   });
 
   it("strips course packaging from certificate titles", () => {
@@ -154,5 +177,25 @@ describe("misc helpers", () => {
     const a = canonicalizeUrl("https://www.github.com/user/repo/");
     const b = canonicalizeUrl("github.com/user/repo");
     expect(a.key).toBe(b.key);
+  });
+});
+
+describe("formatDateRange", () => {
+  it("renders a stored range the way a reader expects", () => {
+    expect(formatDateRange({ start: "2024-06", end: "2024-08" })).toBe("Jun 2024 – Aug 2024");
+    expect(formatDateRange({ start: "2021", end: "2025" })).toBe("2021 – 2025");
+    expect(formatDateRange({ start: "2024-01", current: true })).toBe("Jan 2024 – Present");
+    expect(formatDateRange({ start: "2024-03" })).toBe("Mar 2024");
+    expect(formatDateRange(undefined)).toBeUndefined();
+  });
+
+  it("drops the day — a career summary does not want that precision", () => {
+    expect(formatDateRange({ start: "2024-06-03", end: "2024-08-30" })).toBe("Jun 2024 – Aug 2024");
+  });
+
+  it("collapses a range whose ends read the same", () => {
+    // "2023 – 2023" is a worse way of writing "2023".
+    expect(formatDateRange({ start: "2023", end: "2023" })).toBe("2023");
+    expect(formatDateRange({ start: "2024-05", end: "2024-05" })).toBe("May 2024");
   });
 });

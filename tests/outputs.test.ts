@@ -138,6 +138,73 @@ describe("verifyClaim", () => {
     expect(verifyClaim("Designed a reporting service using Python", source)).toBeNull();
   });
 
+  /**
+   * The verifier gates chat answers as well as resume bullets, and chat is
+   * conversational: it addresses the reader and uses connectives. Every one of
+   * these was previously reported as an invented name, which discarded the
+   * whole answer and replaced it with a record dump — so RAG never once
+   * returned the answer it had actually written.
+   */
+  it("does not flag pronouns or connectives as invented names", () => {
+    const evidence =
+      "Priya Narayanan built an internal reporting service in Python. Machine Learning Specialization, Coursera.";
+    for (const claim of [
+      "Your strongest skills are Python and Machine Learning.",
+      "You completed the Machine Learning Specialization from Coursera.",
+      "Additionally, Priya built an internal reporting service in Python.",
+      "Based on your documents, Python appears most often.",
+      "However, no other certification is recorded.",
+      "I could not find anything further in your documents.",
+    ]) {
+      expect(verifyClaim(claim, evidence), claim).toBeNull();
+    }
+  });
+
+  it("treats a possessive as the name it is formed from", () => {
+    const evidence = "Priya Narayanan worked at Nexora Technologies as a Software Engineering Intern.";
+    expect(verifyClaim("Narayanan's internship was at Nexora Technologies.", evidence)).toBeNull();
+    // …but a possessive of a name that is genuinely absent is still caught.
+    const failure = verifyClaim("Okonkwo's internship was at Nexora Technologies.", evidence);
+    expect(failure).not.toBeNull();
+    expect(failure!.offending).toBe("Okonkwo");
+  });
+
+  it("reads a sentence-opening -ly adverb as grammar, not a name", () => {
+    const evidence = "Priya Narayanan built an internal reporting service in Python.";
+    for (const claim of [
+      "Firstly, Priya built an internal reporting service in Python.",
+      "Notably, the service was written in Python.",
+      "Consequently, Python is her strongest language.",
+    ]) {
+      expect(verifyClaim(claim, evidence), claim).toBeNull();
+    }
+    // Mid-sentence, a "-ly" name is still a name and still has to be grounded.
+    const failure = verifyClaim("The service used Grammarly for checks.", evidence);
+    expect(failure).not.toBeNull();
+    expect(failure!.offending).toBe("Grammarly");
+  });
+
+  it("recognises a date written as a month name against an ISO source", () => {
+    // Stored as "2024-01", read back as "January 2024" — a correct rendering
+    // that was being reported as an invented name.
+    const evidence = "Machine Learning Specialization, Coursera, dates 2024-01.";
+    expect(verifyClaim("You completed it in January 2024.", evidence)).toBeNull();
+    expect(verifyClaim("You completed it in Jan 2024.", evidence)).toBeNull();
+    // A month the source does not contain is still a fabrication.
+    const failure = verifyClaim("You completed it in September 2024.", evidence);
+    expect(failure).not.toBeNull();
+    expect(failure!.offending).toBe("September");
+  });
+
+  it("still catches fabrication in conversational phrasing", () => {
+    // The relaxations above must not open a hole: the same sentence shapes
+    // carrying a real invention have to fail.
+    const evidence = "Priya Narayanan built an internal reporting service in Python.";
+    expect(verifyClaim("Your work at Google was on reporting.", evidence)!.offending).toBe("Google");
+    expect(verifyClaim("Additionally, you used Kubernetes there.", evidence)!.offending).toBe("Kubernetes");
+    expect(verifyClaim("You improved throughput by 45%.", evidence)!.reason).toMatch(/number/);
+  });
+
   it("accepts a number that is genuinely in the source", () => {
     const withNumber = "Reached 91% accuracy on the held-out test set of 640 images.";
     expect(verifyClaim("Reached 91% accuracy", withNumber)).toBeNull();
@@ -256,6 +323,29 @@ describe("portfolio generation", () => {
     expect(html).toContain('id="certifications"');
     // No achievements were seeded, so that section must not be rendered.
     expect(html).not.toContain('id="achievements"');
+  });
+
+  it("escapes text exactly once — no &amp;amp; reaching the reader", async () => {
+    // A heading was passed in pre-escaped and then escaped again by section(),
+    // so the published page displayed the literal text "Skills &amp;
+    // Technologies". Nothing threw and the HTML stayed valid, which is why it
+    // survived: only reading the rendered output catches it.
+    await seedKnowledge();
+    const kp = await buildKnowledgeProfile(UID);
+    const html = renderPortfolioHTML(await buildPortfolioContent(kp));
+
+    expect(html).not.toMatch(/&amp;(amp|lt|gt|quot|#39);/);
+    expect(html).toContain("Skills &amp; Technologies");
+  });
+
+  it("labels an unclassified link by where it goes, not as \"Link\"", async () => {
+    // A credential URL sat in the hero beside GitHub and LinkedIn reading
+    // simply "Link", which tells the reader nothing.
+    const { labelForUrl } = await import("@/lib/portfolio/content");
+    expect(labelForUrl("https://datacamp.com/certificate/DC-4471")).toBe("Datacamp");
+    expect(labelForUrl("https://www.credly.com/badges/abc")).toBe("Credly");
+    expect(labelForUrl("coursera.org/verify/XYZ")).toBe("Coursera");
+    expect(labelForUrl("not a url at all")).toBe("Link");
   });
 
   it("honours the section toggles", async () => {
