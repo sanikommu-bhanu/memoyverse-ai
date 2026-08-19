@@ -61,7 +61,8 @@ interface Entry {
 export default function Journey() {
   const router = useRouter();
   const [entries, setEntries] = useState<Entry[]>([]);
-  const [undated, setUndated] = useState<any[]>([]);
+  const [undated, setUndated] = useState<Entry[]>([]);
+  const [pending, setPending] = useState<any[]>([]);
   const [filter, setFilter] = useState<Filter>("All");
   const [loading, setLoading] = useState(true);
 
@@ -72,20 +73,27 @@ export default function Journey() {
           fetch("/api/knowledge?view=timeline", { headers }),
           fetch("/api/documents", { headers }),
         ]);
-        const timeline = (await timelineRes.json()).timeline ?? [];
-        setEntries(timeline);
+        const payload = await timelineRes.json();
+        setEntries(payload.timeline ?? []);
+        // Entities the extractor found that carry no date. The server decides
+        // this per entity — working it out here from documents absent off the
+        // timeline used to hide every undated item that shared a document with
+        // a dated one.
+        setUndated(payload.undated ?? []);
 
-        // Documents whose entities carry no date, so they cannot be placed.
+        // Documents still in flight (or failed) have produced no entity yet, so
+        // neither list above can account for them.
         const docs = (await docsRes.json()).docs ?? [];
-        const placed = new Set(timeline.flatMap((e: Entry) => e.sources.map((s) => s.docId)));
-        setUndated(docs.filter((d: any) => !placed.has(d.id)));
+        setPending(docs.filter((d: any) => d.stage !== "completed"));
       } finally {
         setLoading(false);
       }
     });
   }, []);
 
-  const shown = entries.filter((e) => filter === "All" || TYPE_FILTER[e.type] === filter);
+  const matches = (e: Entry) => filter === "All" || TYPE_FILTER[e.type] === filter;
+  const shown = entries.filter(matches);
+  const shownUndated = undated.filter(matches);
 
   /** Groups entries by year so the timeline reads as a chronology. */
   const byYear = shown.reduce<Record<string, Entry[]>>((acc, entry) => {
@@ -124,7 +132,7 @@ export default function Journey() {
           <div style={{display:"flex",flexDirection:"column",gap:10}}>
             {[1,2,3].map(i=><div key={i} className="shimmer-box" style={{height:76,borderRadius:18}}/>)}
           </div>
-        ) : shown.length===0 ? (
+        ) : shown.length===0 && shownUndated.length===0 ? (
           <div style={{textAlign:"center",padding:"64px 24px"}}>
             <div style={{fontSize:48,marginBottom:16}}>📅</div>
             <p style={{fontWeight:600,color:"#111",marginBottom:8}}>
@@ -178,25 +186,59 @@ export default function Journey() {
           </div>
         )}
 
-        {/* Documents with no dated milestone — shown, not silently dropped */}
-        {!loading && filter === "All" && undated.length > 0 && (
+        {/* Entities the documents proved but never dated. Real knowledge with one
+            field missing — shown rather than dropped, and never given a fake date. */}
+        {!loading && shownUndated.length > 0 && (
           <div style={{marginTop:16}}>
             <p style={{fontSize:11,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,marginBottom:12}}>
-              Not on the timeline ({undated.length})
+              Other Professional Experience ({shownUndated.length})
             </p>
             <p style={{fontSize:12,color:"#9A9A9E",marginBottom:12,lineHeight:1.5}}>
-              These documents did not state a date, so they have no place on a timeline. They are still fully searchable.
+              Your documents evidence these, but did not state a date — so they have no place on a timeline. They count everywhere else.
             </p>
             <div style={{display:"flex",flexDirection:"column",gap:8}}>
-              {undated.slice(0,10).map((d:any)=>(
+              {shownUndated.map((entry, i)=>(
+                <div key={entry.id+i} className="card anim-up" style={{padding:16,display:"flex",gap:12,animationDelay:`${i*40}ms`}}>
+                  <div style={{width:40,height:40,background:COLORS[entry.type]||"#111",borderRadius:"50%",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,flexShrink:0}}>
+                    {ICONS[entry.type]||"📌"}
+                  </div>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:15,fontWeight:700,color:"#111",marginBottom:4,lineHeight:1.3}}>{entry.title}</div>
+                    {entry.subtitle && (
+                      <div style={{fontSize:12,color:"#6B6B6F",marginBottom:6}}>{entry.subtitle}</div>
+                    )}
+                    {entry.sources.length>0 && (
+                      <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:8}}>
+                        {entry.sources.slice(0,3).map(s=>(
+                          <span key={s.docId} className="tag" style={{fontSize:10,cursor:"pointer"}}
+                            onClick={()=>router.push(`/document/${s.docId}`)}>
+                            📄 {s.docTitle.length>22?s.docTitle.slice(0,22)+"…":s.docTitle}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Documents that have not finished processing have produced no entity yet,
+            so neither list above can account for them. */}
+        {!loading && filter === "All" && pending.length > 0 && (
+          <div style={{marginTop:24}}>
+            <p style={{fontSize:11,fontWeight:700,color:"#9A9A9E",textTransform:"uppercase",letterSpacing:.5,marginBottom:12}}>
+              Still processing ({pending.length})
+            </p>
+            <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {pending.slice(0,10).map((d:any)=>(
                 <div key={d.id} className="card" onClick={()=>router.push(`/document/${d.id}`)}
                   style={{padding:12,cursor:"pointer",display:"flex",alignItems:"center",gap:10}}>
-                  <span style={{fontSize:18}}>📄</span>
+                  <span style={{fontSize:18}}>{d.stage==="failed"?"⚠️":"⏳"}</span>
                   <div style={{flex:1,minWidth:0}}>
                     <div style={{fontSize:13,fontWeight:600,color:"#111",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{d.title}</div>
-                    <div style={{fontSize:11,color:"#9A9A9E"}}>
-                      {d.cat}{d.stage!=="completed" ? ` · ${d.stageMessage||d.stage}` : ""}
-                    </div>
+                    <div style={{fontSize:11,color:"#9A9A9E"}}>{d.stageMessage||d.stage}</div>
                   </div>
                 </div>
               ))}

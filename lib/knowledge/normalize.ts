@@ -12,7 +12,7 @@
  * is retained in the entity's `aliases`, and the provenance quote keeps the
  * exact sentence the document used.
  */
-import type { EntityType } from "./types";
+import type { DateRange, EntityType } from "./types";
 
 // ─── Text primitives ─────────────────────────────────────────────────────────
 
@@ -104,7 +104,15 @@ const SKILL_ALIASES: Record<string, string> = {
   // Languages
   js: "JavaScript",
   ecmascript: "JavaScript",
+  // Canonical spellings are listed as their own aliases on purpose. The model
+  // writes "javascript", "Javascript" and "JavaScript" across three documents,
+  // and only the last survives titleCaseSkill's "already deliberately cased"
+  // rule — so without an entry here the same skill reaches a resume as
+  // "Javascript". These make the display spelling independent of what the
+  // model happened to type.
+  javascript: "JavaScript",
   ts: "TypeScript",
+  typescript: "TypeScript",
   py: "Python",
   python3: "Python",
   python2: "Python",
@@ -142,6 +150,14 @@ const SKILL_ALIASES: Record<string, string> = {
   computervision: "Computer Vision",
   tf: "TensorFlow",
   tensorflow: "TensorFlow",
+  opencv: "OpenCV",
+  "open cv": "OpenCV",
+  keras: "Keras",
+  pandas: "Pandas",
+  numpy: "NumPy",
+  matplotlib: "Matplotlib",
+  huggingface: "Hugging Face",
+  langchain: "LangChain",
   torch: "PyTorch",
   pytorch: "PyTorch",
   sklearn: "Scikit-learn",
@@ -154,6 +170,10 @@ const SKILL_ALIASES: Record<string, string> = {
   mongo: "MongoDB",
   mongodb: "MongoDB",
   mysql: "MySQL",
+  sqlite: "SQLite",
+  redis: "Redis",
+  firebase: "Firebase",
+  elasticsearch: "Elasticsearch",
   // Cloud / infra
   aws: "AWS",
   amazonwebservices: "AWS",
@@ -164,12 +184,19 @@ const SKILL_ALIASES: Record<string, string> = {
   microsoftazure: "Microsoft Azure",
   k8s: "Kubernetes",
   kubernetes: "Kubernetes",
+  docker: "Docker",
+  terraform: "Terraform",
+  jenkins: "Jenkins",
+  github: "GitHub",
+  gitlab: "GitLab",
   cicd: "CI/CD",
   // Web
   html5: "HTML",
   css3: "CSS",
   tailwindcss: "Tailwind CSS",
   tailwind: "Tailwind CSS",
+  graphql: "GraphQL",
+  grpc: "gRPC",
   restapi: "REST APIs",
   restapis: "REST APIs",
   restfulapi: "REST APIs",
@@ -612,4 +639,34 @@ export function dateSortValue(raw?: string): number {
   if (!norm) return 0;
   const [y, m = "01", d = "01"] = norm.split("-");
   return Number(y) * 10000 + Number(m) * 100 + Number(d);
+}
+
+/**
+ * Renders a stored date range the way a reader expects to see it.
+ *
+ * Shared because the resume and the portfolio each had their own version and
+ * they disagreed: the resume printed "Jun 2024 – Aug 2024" while the portfolio
+ * printed the raw stored value, "2024-06-03 – 2024-08-30". Both draw from the
+ * same entity, so the same engagement was described two different ways
+ * depending on which page the reader was looking at.
+ *
+ * A day is dropped rather than shown — "3 June" is precision a career summary
+ * does not want — and a range whose ends render identically collapses, because
+ * "2023 – 2023" is a worse way of writing "2023".
+ */
+export function formatDateRange(d?: DateRange): string | undefined {
+  if (!d) return undefined;
+
+  const fmt = (iso?: string): string | undefined => {
+    if (!iso) return undefined;
+    const [year, month] = iso.split("-");
+    if (!month) return year;
+    const name = new Date(Number(year), Number(month) - 1, 1).toLocaleString("en-US", { month: "short" });
+    return `${name} ${year}`;
+  };
+
+  const start = fmt(d.start);
+  const end = d.current ? "Present" : fmt(d.end);
+  if (start && end) return start === end ? start : `${start} – ${end}`;
+  return start ?? end;
 }
