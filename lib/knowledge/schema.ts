@@ -66,12 +66,24 @@ const dateStr = z.preprocess((v) => {
   return normalizeDate(s);
 }, z.string().max(40).optional());
 
-/** The verbatim supporting quote. Required on every extracted item. */
-const evidence = z
-  .string()
-  .trim()
-  .min(3, "evidence must quote the document")
-  .max(600);
+/** How long a supporting quote may be before it is clamped. */
+const EVIDENCE_MAX = 600;
+
+/**
+ * The verbatim supporting quote. Required on every extracted item.
+ *
+ * An over-long quote is truncated rather than rejected. The model
+ * occasionally quotes a whole paragraph where a sentence would do, and a
+ * single such quote used to fail validation for the entire document — costing
+ * a full re-extraction call, which is the most expensive thing the pipeline
+ * does. Truncating keeps a verbatim prefix of a quote the model really did
+ * copy, and that prefix is still checked against the source by
+ * {@link isGrounded}, so the repair cannot let anything ungrounded through.
+ */
+const evidence = z.preprocess(
+  (v) => (typeof v === "string" ? v.trim().slice(0, EVIDENCE_MAX) : v),
+  z.string().trim().min(3, "evidence must quote the document").max(EVIDENCE_MAX),
+);
 
 const confidence = z.coerce.number().int().min(0).max(100).default(70);
 
