@@ -23,6 +23,7 @@ import {
   type Extraction,
 } from "./schema";
 import { canonicalizeSkill, dateToYear, isSoftSkill, normalizeDate } from "./normalize";
+import { extractSharded, filterUncited, type ShardOutcome } from "./shards";
 import type { DocumentKind } from "./types";
 
 // ─── Document classification ─────────────────────────────────────────────────
@@ -162,6 +163,13 @@ export interface ExtractionResult {
   dropped: Record<string, number>;
   /** Populated when the AI path failed entirely and the fallback was used. */
   aiError?: string;
+  /**
+   * Per-shard timings, present when the sharded extractor ran. This is what
+   * makes "which part of analysis is slow" answerable without guessing — the
+   * whole design is a bet that the slowest shard is much cheaper than the
+   * single call it replaced, and this is the receipt.
+   */
+  shards?: ShardOutcome[];
 }
 
 /**
@@ -211,7 +219,7 @@ async function aiExtract(
  * against the document, and the matching line becomes the evidence quote — so
  * fallback extractions are grounded in the same way AI ones are.
  */
-const SKILL_VOCAB = [
+export const SKILL_VOCAB = [
   "Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust", "Ruby", "PHP",
   "Swift", "Kotlin", "Scala", "R", "MATLAB", "SQL", "HTML", "CSS",
   "React", "React Native", "Next.js", "Vue.js", "Angular", "Svelte", "Node.js", "Express",
@@ -373,6 +381,53 @@ export async function extractKnowledge(
       attempts: 0,
       dropped: {},
       aiError: "No AI provider configured (COHERE_API_KEY is unset).",
+    };
+  }
+
+  // The sharded extractor is the default path. `EXTRACT_MODE=single` restores
+  // the original one-call behaviour, which is kept because it is the reference
+  // implementation the sharded one is measured against — and because a
+  // deployment on a model that handles long JSON better than it handles five
+  // concurrent requests should be able to choose it without a code change.
+  if (process.env.EXTRACT_MODE !== "single") {
+    const sharded = await extractSharded(
+      text,
+      fileName,
+      kind,
+      KIND_GUIDANCE[kind],
+      EXTRACT_CHAR_LIMIT,
+    );
+    const failures = sharded.outcomes.filter((o) => !o.ok);
+
+    if (sharded.anySucceeded) {
+      // Grounded on each item's own identifying text rather than on a quote —
+      // see filterUncited. The haystack is the text actually sent to the model,
+      // so nothing outside that window can be claimed.
+      const { data, dropped } = filterUncited(sharded.extraction, text);
+      return {
+        extraction: data,
+        method: "ai",
+        attempts: sharded.outcomes.length,
+        dropped,
+        shards: sharded.outcomes,
+        // Partial success is reported rather than hidden: the document really
+        // is missing whatever the failed shard was responsible for, and the
+        // record should say so.
+        ...(failures.length
+          ? { aiError: `${failures.length} of ${sharded.outcomes.length} analysis shards failed: ${failures.map((f) => `${f.id} (${f.error})`).join("; ")}` }
+          : {}),
+      };
+    }
+
+    return {
+      extraction: heuristicExtract(rawText, fileName, kind),
+      method: "heuristic",
+      attempts: sharded.outcomes.length,
+      dropped: {},
+      shards: sharded.outcomes,
+      aiError: failures.length
+        ? `Every analysis shard failed: ${failures.map((f) => `${f.id} (${f.error})`).join("; ")}`
+        : "Analysis returned nothing usable.",
     };
   }
 

@@ -15,7 +15,7 @@ import { generateResume, renderResumeMarkdown, verifyClaim } from "@/lib/resume/
 import { validateResumeMarkdown } from "@/lib/resume/validate";
 import { renderMarkdownToPdf, isPdfBuffer } from "@/lib/pdf/render";
 import { buildPortfolioContent, isGenericFiller } from "@/lib/portfolio/content";
-import { renderPortfolioHTML, renderEmptyPortfolio, esc } from "@/lib/portfolio/render";
+import { renderPortfolioHTML, renderEmptyPortfolio, esc, humanizeName } from "@/lib/portfolio/render";
 import { computeInsights, matchRoles } from "@/lib/insights";
 
 const UID = "local";
@@ -520,5 +520,29 @@ describe("portfolio copy quality", () => {
     ]) {
       expect(isGenericFiller(phrase), `"${phrase}" should be accepted`).toBe(false);
     }
+  });
+});
+
+describe("humanizeName", () => {
+  it("restores casing to an all-caps name", () => {
+    // Resume headers are set in capitals far more often than not, so this is
+    // the common case rather than an edge one.
+    expect(humanizeName("PRIYA NARAYANAN")).toBe("Priya Narayanan");
+  });
+
+  it("leaves a name the person cased themselves alone", () => {
+    expect(humanizeName("Priya Narayanan")).toBe("Priya Narayanan");
+    expect(humanizeName("Ronald McDonald")).toBe("Ronald McDonald");
+    expect(humanizeName("Guido van Rossum")).toBe("Guido van Rossum");
+  });
+
+  it("handles apostrophes, hyphens and particles", () => {
+    expect(humanizeName("SEAN O'BRIEN-SMITH")).toBe("Sean O'Brien-Smith");
+    expect(humanizeName("MARIA DE LA CRUZ")).toBe("Maria de la Cruz");
+  });
+
+  it("returns empty input unchanged", () => {
+    expect(humanizeName("")).toBe("");
+    expect(humanizeName("   ")).toBe("");
   });
 });

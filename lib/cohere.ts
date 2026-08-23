@@ -83,51 +83,97 @@ if (typeof process !== "undefined" && !process.env.__COHERE_DIAGNOSTICS_RUN) {
 }
 
 // ─── 2. Rate Limiting & Queueing ────────────────────────────────────────────
-// Cohere trial keys: Embed = 5 calls/min (1 every 12s), Chat = 20 calls/min (1 every 3s)
-class ThrottleQueue {
-  private queue: (() => void)[] = [];
-  private isRunning = false;
-  private intervalMs: number;
-  private lastCallTime = 0;
+/**
+ * Sliding-window rate limiter.
+ *
+ * The previous implementation spaced every call by a fixed interval, which
+ * made concurrency impossible: two calls issued at the same instant were run
+ * three seconds apart even though the account's budget had room for both. That
+ * is the correct shape for a serial pipeline and the wrong one for a parallel
+ * extractor — sharding analysis into five concurrent calls bought nothing,
+ * because the queue put them back in a line.
+ *
+ * A sliding window models the actual limit instead. Cohere counts *requests
+ * per minute*; within that budget it does not care whether they arrive
+ * together. So a burst of five starts immediately, and only the call that
+ * would genuinely exceed the window waits — until the oldest timestamp falls
+ * out of it, not for a fixed interval.
+ *
+ * `enqueue()` keeps its old signature so every call site is unchanged.
+ */
+class RateLimiter {
+  /** Timestamps of calls admitted within the current window. */
+  private admitted: number[] = [];
+  /** Resolvers waiting for room, served strictly in arrival order. */
+  private waiting: (() => void)[] = [];
+  private draining = false;
 
-  constructor(intervalMs: number) {
-    this.intervalMs = intervalMs;
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number = 60_000,
+  ) {}
+
+  /** Drops timestamps that have aged out of the window. */
+  private prune(now: number): void {
+    const cutoff = now - this.windowMs;
+    while (this.admitted.length && this.admitted[0] <= cutoff) this.admitted.shift();
   }
 
+  /** Resolves when this caller may issue its request. */
   async enqueue(): Promise<void> {
     return new Promise((resolve) => {
-      this.queue.push(resolve);
-      this.processQueue();
+      this.waiting.push(resolve);
+      void this.drain();
     });
   }
 
-  private async processQueue() {
-    if (this.isRunning) return;
-    this.isRunning = true;
+  private async drain(): Promise<void> {
+    if (this.draining) return;
+    this.draining = true;
 
-    while (this.queue.length > 0) {
+    while (this.waiting.length) {
       const now = Date.now();
-      const timeSinceLast = now - this.lastCallTime;
-      if (timeSinceLast < this.intervalMs) {
-        await new Promise(r => setTimeout(r, this.intervalMs - timeSinceLast));
+      this.prune(now);
+
+      if (this.admitted.length < this.limit) {
+        this.admitted.push(now);
+        this.waiting.shift()!();
+        continue;
       }
 
-      this.lastCallTime = Date.now();
-      const resolve = this.queue.shift();
-      if (resolve) resolve();
+      // The window is full. The earliest moment room opens is when the oldest
+      // admitted call ages out — waiting any less would just spin.
+      const waitMs = this.admitted[0] + this.windowMs - now;
+      await new Promise((r) => setTimeout(r, Math.max(waitMs, 25)));
     }
 
-    this.isRunning = false;
+    this.draining = false;
   }
 }
 
-// Defaults match Cohere TRIAL key limits (Embed = 5 calls/min, Chat = 20 calls/min).
-// A production/paid key has much higher limits — override via env vars so this
-// queue doesn't artificially throttle a paid deployment down to trial speed.
-const EMBED_INTERVAL_MS = Number(process.env.COHERE_EMBED_INTERVAL_MS) || 12000;
-const CHAT_INTERVAL_MS = Number(process.env.COHERE_CHAT_INTERVAL_MS) || 3000;
-const embedQueue = new ThrottleQueue(EMBED_INTERVAL_MS);
-const chatQueue = new ThrottleQueue(CHAT_INTERVAL_MS);
+/**
+ * Requests per minute allowed against each endpoint.
+ *
+ * Defaults match Cohere TRIAL key limits (Embed 5/min, Chat 20/min). A paid
+ * key is far higher, so both are env-overridable — a production deployment
+ * that left these at trial values would throttle itself for no reason.
+ *
+ * `COHERE_*_INTERVAL_MS` from the previous fixed-interval scheme is still
+ * honoured so existing deployments keep working: an interval of N ms is the
+ * same budget as 60000/N requests per minute.
+ */
+function rpmFrom(rpmVar: string, intervalVar: string, fallbackRpm: number): number {
+  const rpm = Number(process.env[rpmVar]);
+  if (Number.isFinite(rpm) && rpm > 0) return rpm;
+  const interval = Number(process.env[intervalVar]);
+  if (Number.isFinite(interval) && interval > 0) return Math.max(1, Math.floor(60_000 / interval));
+  return fallbackRpm;
+}
+
+const EMBED_RPM = rpmFrom("COHERE_EMBED_RPM", "COHERE_EMBED_INTERVAL_MS", 5);
+const CHAT_RPM = rpmFrom("COHERE_CHAT_RPM", "COHERE_CHAT_INTERVAL_MS", 20);
+const embedQueue = new RateLimiter(EMBED_RPM);
+const chatQueue = new RateLimiter(CHAT_RPM);
 
 // ─── 3. Retry Logic & Error Handling ────────────────────────────────────────
 const delay = (ms: number) => new Promise(r => setTimeout(r, ms));

@@ -394,8 +394,45 @@ export interface KnowledgeDocument {
   /** Overall extraction confidence, 0–100. */
   confidence: number;
 
+  /**
+   * What the deterministic reader found, available the moment text extraction
+   * finishes and before the model has been called.
+   *
+   * This exists so the upload stops being a wait. Text extraction takes well
+   * under a second on a normal document, and everything here is a regex or a
+   * vocabulary match over the text already in hand — so a user can see the real
+   * skills and organizations in their file almost immediately, instead of a
+   * progress ring standing in for them.
+   *
+   * It is deliberately *not* written to the knowledge graph. The graph is the
+   * verified record that the resume and portfolio are built from, and the
+   * heuristic reader trades precision for speed — it matches a vocabulary and a
+   * capitalisation pattern, so it finds things the model would correctly reject.
+   * Writing those in and retracting them later would mean the graph is briefly
+   * wrong, and anything generated in that window would be wrong with it.
+   * Keeping the preview on the document instead means the fast path can never
+   * degrade the slow one.
+   */
+  preview?: DocumentPreview;
+
   uploadedAt: string;
   processedAt?: string;
+}
+
+/** The instant, pre-AI reading of a document. See {@link KnowledgeDocument.preview}. */
+export interface DocumentPreview {
+  /** Vocabulary terms matched in the text. */
+  skills: string[];
+  /** Organization-shaped names found by pattern. */
+  organizations: string[];
+  /** URLs present in the document. */
+  links: string[];
+  /** Latest four-digit year in the text, when there is one. */
+  year?: string;
+  /** Characters of text read. Lets the UI say how much was actually found. */
+  textLength: number;
+  /** When this preview was produced. */
+  at: string;
 }
 
 // ─── Derived profile ─────────────────────────────────────────────────────────

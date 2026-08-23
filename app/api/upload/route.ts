@@ -135,15 +135,24 @@ export async function POST(req: NextRequest) {
 
     const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
     const tmpPath = path.join(os.tmpdir(), `mv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`);
-    fs.writeFileSync(tmpPath, buf);
+    await fs.promises.writeFile(tmpPath, buf);
 
-    prepared.push({
-      file,
-      tmpPath,
-      contentHash,
-      fileUrl: await uploadToStorage(uid, tmpPath, file),
-    });
+    prepared.push({ file, tmpPath, contentHash });
   }
+
+  // ─── Upload the originals concurrently ─────────────────────────────────────
+  //
+  // Every one of these is a round trip to Cloud Storage followed by a second
+  // round trip for the signed URL, and they are completely independent of each
+  // other. Awaiting them inside the staging loop above made a twenty-file
+  // upload pay for twenty of them end to end, for no reason beyond where the
+  // call happened to sit. Nothing here depends on an earlier file's result, so
+  // the whole set costs one round trip's latency rather than N.
+  await Promise.all(
+    prepared.map(async (p) => {
+      p.fileUrl = await uploadToStorage(uid, p.tmpPath, p.file);
+    }),
+  );
 
   if (!prepared.length) {
     // Nothing to process — answer immediately rather than opening a stream that

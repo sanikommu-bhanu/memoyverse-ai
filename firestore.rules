@@ -5,5 +5,20 @@ service cloud.firestore {
     match /users/{userId}/{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == userId;
     }
+
+    // Portfolio publication records: slug → owner, section selection, view
+    // counts. Reached only through the Admin SDK on the server, which bypasses
+    // these rules entirely, so denying every client is both correct and
+    // load-bearing rather than an oversight.
+    //
+    // It must stay denied. A client that could read this collection could
+    // enumerate every published portfolio and the uid behind each one; a client
+    // that could write it could repoint someone else's public link at their own
+    // knowledge base, or inflate their own view count. The public page is
+    // served by app/p/[slug]/route.ts, which resolves the slug server-side —
+    // no browser ever needs to touch this collection.
+    match /portfolios/{slug} {
+      allow read, write: if false;
+    }
   }
 }

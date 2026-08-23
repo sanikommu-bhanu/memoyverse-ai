@@ -12,7 +12,7 @@
  * document actually evidenced. They are real, current values computed from the
  * source of truth — not a second copy of the data that can drift away from it.
  */
-import type { Entity, KnowledgeDocument } from "./types";
+import type { DocumentPreview, Entity, KnowledgeDocument } from "./types";
 
 /** Category vocabulary the existing UI filters and icons are keyed on. */
 export type LegacyCategory =
@@ -120,6 +120,15 @@ export interface ClientDocument {
   entityCount: number;
   chunkCount: number;
   entities: ClientEntities;
+  /**
+   * What the deterministic reader found before analysis ran.
+   *
+   * Sent while the document is still processing, which is the only time it is
+   * interesting: once entities exist they are strictly better, and the views
+   * prefer them. It is what lets the upload screen show real contents instead
+   * of a spinner. See {@link KnowledgeDocument.preview}.
+   */
+  preview?: DocumentPreview;
   /** Extracted text, capped — the document detail view shows an excerpt. */
   rawText?: string;
 }
@@ -160,6 +169,9 @@ export function toClientDocument(
     entityCount: doc.entityCount ?? 0,
     chunkCount: doc.chunkCount ?? 0,
     entities: entitiesForDocument(entities),
+    // Dropped once the real thing exists, so a completed document never ships
+    // both and no view has to decide which of the two to believe.
+    ...(doc.preview && doc.stage !== "completed" ? { preview: doc.preview } : {}),
     ...(opts.includeText ? { rawText: doc.rawText?.slice(0, 12000) } : {}),
   };
 }

@@ -24,7 +24,7 @@
  */
 import { embedBatch } from "../cohere";
 import { chunkDocument } from "./chunking";
-import { deriveYear, extractKnowledge } from "./extract";
+import { deriveYear, extractKnowledge, heuristicExtract } from "./extract";
 import { applyExtraction } from "./apply";
 import { GraphBuilder } from "./merge";
 import { withLock } from "./lock";
@@ -49,6 +49,7 @@ import type {
   ProcessingStage,
   SourceType,
   StageRecord,
+  DocumentPreview,
 } from "./types";
 
 // ─── Events ──────────────────────────────────────────────────────────────────
@@ -67,6 +68,7 @@ export const STAGE_MESSAGES: Record<ProcessingStage, string> = {
 
 export type PipelineEvent =
   | { type: "stage"; docId: string; stage: ProcessingStage; message: string; progress: number }
+  | { type: "preview"; docId: string; preview: DocumentPreview }
   | { type: "done"; docId: string; doc: KnowledgeDocument; stats: IngestStats }
   | { type: "error"; docId: string; stage: ProcessingStage; error: string };
 
@@ -167,6 +169,32 @@ export interface IngestInput {
 
 /** Text beyond this is not stored on the document record; chunks carry the rest. */
 const RAW_TEXT_STORE_LIMIT = 40_000;
+
+/**
+ * The instant reading of a document, produced the moment its text is available.
+ *
+ * Built from {@link heuristicExtract} rather than a second vocabulary of its
+ * own, so what the user is shown while waiting is exactly what the system would
+ * fall back to if the model never answered. A preview that found things the
+ * fallback could not would be a promise the pipeline cannot keep.
+ *
+ * Everything here is capped. This is a glance at a document, not its contents,
+ * and a resume listing sixty matched terms tells the reader less than one
+ * listing the first dozen.
+ */
+function buildPreview(rawText: string): DocumentPreview {
+  const rough = heuristicExtract(rawText, "preview", "other");
+  const years = [...rawText.matchAll(/\b(?:19|20)\d{2}\b/g)].map((m) => m[0]).sort();
+
+  return {
+    skills: rough.skills.slice(0, 12).map((s) => s.name),
+    organizations: rough.organizations.slice(0, 5).map((o) => o.name),
+    links: rough.links.slice(0, 5).map((l) => l.url),
+    ...(years.length ? { year: years[years.length - 1] } : {}),
+    textLength: rawText.length,
+    at: new Date().toISOString(),
+  };
+}
 
 function newDocId(): string {
   return `doc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -344,11 +372,20 @@ export async function ingestDocument(
   flags.textExtracted = true;
   doc.rawText = rawText.slice(0, RAW_TEXT_STORE_LIMIT);
   doc.rawTextLength = rawText.length;
+
+  // ─── instant preview ───────────────────────────────────────────────────────
+  // Costs a few milliseconds of regex over text already in memory, and turns
+  // the several seconds of analysis that follow from a blank wait into a wait
+  // with the document's actual contents on screen. Persisted with the text in
+  // one write rather than two, so it is free in round trips as well.
+  doc.preview = buildPreview(rawText);
   await patchDocument(uid, docId, {
     rawText: doc.rawText,
     rawTextLength: doc.rawTextLength,
+    preview: doc.preview,
     flags,
   });
+  await emit({ type: "preview", docId, preview: doc.preview });
 
   return runFromAnalysis(uid, doc, rawText, flags, stageHistory, enterStage, fail, emit, timer);
 }

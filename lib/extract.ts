@@ -35,6 +35,52 @@ async function runOCR(imgPath: string): Promise<string> {
   return r.data.text || "";
 }
 
+/**
+ * How many pages are OCR'd at once.
+ *
+ * OCR is CPU-bound, so the ceiling is cores, not I/O. Four is a deliberate
+ * compromise: it is the point past which extra workers on a typical deployment
+ * container stop adding throughput and start competing for the same cores,
+ * and it leaves headroom for the request that is being served alongside.
+ */
+const OCR_CONCURRENCY = Number(process.env.OCR_CONCURRENCY) || 4;
+
+/**
+ * OCRs many page images, keeping several in flight and preserving page order.
+ *
+ * The previous loop did one page at a time, and each call to
+ * `Tesseract.recognize` starts a worker, loads the language data, and tears the
+ * worker down again — so a ten-page scan paid that setup ten times over,
+ * serially. A scanned PDF was routinely the slowest thing in the pipeline
+ * after analysis for reasons that had nothing to do with recognition itself.
+ *
+ * Results are written back by index rather than pushed, because the pages
+ * finish out of order and a document whose paragraphs are shuffled is worse
+ * than one that took longer to read.
+ */
+async function runOCRBatch(paths: string[]): Promise<string[]> {
+  const out: string[] = new Array(paths.length).fill("");
+  let next = 0;
+
+  const worker = async () => {
+    while (true) {
+      const index = next++;
+      if (index >= paths.length) return;
+      try {
+        out[index] = await runOCR(paths[index]);
+      } catch (e: any) {
+        // One unreadable page must not lose the other nine.
+        console.warn(`[Extract] OCR failed on page ${index + 1}:`, e?.message);
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(OCR_CONCURRENCY, paths.length) }, worker),
+  );
+  return out;
+}
+
 export async function extractText(filePath: string, mime: string, name: string): Promise<string> {
   const ext = path.extname(name).toLowerCase();
   try {
@@ -55,24 +101,31 @@ export async function extractText(filePath: string, mime: string, name: string):
         const { createCanvas } = await import(/* webpackIgnore: true */ "canvas");
         const data = new Uint8Array(fs.readFileSync(filePath));
         const pdfDoc = await (pdfjsLib as any).getDocument({ data }).promise;
-        const pageTexts: string[] = [];
+        const pageCount = Math.min(pdfDoc.numPages, 10);
 
-        for (let i = 1; i <= Math.min(pdfDoc.numPages, 10); i++) {
+        // Rendering and preprocessing are separated from recognition so the
+        // recognition — the expensive half — can be batched. Rendering stays
+        // sequential because the pages share one pdfjs document.
+        const rendered: { raw: string; proc: string }[] = [];
+        for (let i = 1; i <= pageCount; i++) {
           const page = await pdfDoc.getPage(i);
           const viewport = page.getViewport({ scale: 2.0 });
           const canvas = createCanvas(viewport.width, viewport.height);
           const ctx = canvas.getContext("2d");
           await page.render({ canvasContext: ctx as any, viewport }).promise;
 
-          // Write canvas to a temp PNG, preprocess it, then OCR
           const tmpPage = path.join(os.tmpdir(), `mv_pdf_p${i}_${Date.now()}.png`);
-          fs.writeFileSync(tmpPage, canvas.toBuffer("image/png"));
+          await fs.promises.writeFile(tmpPage, canvas.toBuffer("image/png"));
           let procPath = tmpPage;
           try { procPath = await preprocessImage(tmpPage); } catch { /* use raw */ }
-          const pageText = await runOCR(procPath);
-          pageTexts.push(pageText);
-          try { fs.unlinkSync(tmpPage); } catch {}
-          if (procPath !== tmpPage) try { fs.unlinkSync(procPath); } catch {}
+          rendered.push({ raw: tmpPage, proc: procPath });
+        }
+
+        const pageTexts = await runOCRBatch(rendered.map((r) => r.proc));
+
+        for (const { raw, proc } of rendered) {
+          try { fs.unlinkSync(raw); } catch {}
+          if (proc !== raw) try { fs.unlinkSync(proc); } catch {}
         }
         return pageTexts.join("\n\n").trim() || `File: ${name}`;
       } catch (ocrErr: any) {

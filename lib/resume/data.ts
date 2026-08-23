@@ -148,6 +148,90 @@ function technologiesFor(entity: Entity, relations: Relation[], byId: Map<string
   return [...names].slice(0, 10);
 }
 
+/** Words carrying no distinguishing meaning when comparing two bullets. */
+const BULLET_STOPWORDS = new Set([
+  "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from",
+  "as", "into", "using", "used", "use", "that", "this", "it", "its", "was", "were", "is", "are",
+  "be", "been", "which", "than", "then", "also", "our", "their", "my", "we", "i",
+]);
+
+/** Content words of a bullet, lowercased and stemmed just enough to compare. */
+function contentWords(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of text.toLowerCase().split(/[^a-z0-9+#.]+/)) {
+    if (!raw || BULLET_STOPWORDS.has(raw)) continue;
+    // "developed"/"develop"/"developing" must collide, or the commonest form of
+    // restatement — the same sentence in a different tense — reads as two facts.
+    const stem = raw.replace(/(ing|ed|es|s)$/, "");
+    out.add(stem.length >= 3 ? stem : raw);
+  }
+  return out;
+}
+
+/**
+ * How much two bullets say the same thing, 0–1.
+ *
+ * Overlap is measured against the *smaller* bullet rather than the union.
+ * "Built an internal reporting service" and "Built an internal reporting
+ * service in Python for the finance team" share everything the first one says;
+ * scored against the union they look only half alike, and the shorter, strictly
+ * redundant line survives onto the resume beside the fuller one.
+ */
+function bulletOverlap(a: string, b: string): number {
+  const wa = contentWords(a);
+  const wb = contentWords(b);
+  if (!wa.size || !wb.size) return 0;
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  return shared / Math.min(wa.size, wb.size);
+}
+
+/**
+ * Above this, two bullets are treated as the same fact stated twice.
+ *
+ * 0.7 rather than something stricter because the duplicates that actually reach
+ * a resume are paraphrases, not copies: the same internship described in the
+ * candidate's resume and again in the employer's completion letter. Both merge
+ * onto one entity, and both used to be printed.
+ */
+const BULLET_DUPLICATE_THRESHOLD = 0.7;
+
+/**
+ * How much a bullet is worth keeping when two say the same thing.
+ *
+ * A concrete number is the single most valuable thing a resume line can carry,
+ * so a line with one outranks a longer line without. Length breaks ties after
+ * that, on the assumption that the fuller statement of a fact is the better one.
+ */
+function bulletValue(text: string): number {
+  const hasNumber = /\d/.test(text) ? 1000 : 0;
+  return hasNumber + Math.min(text.length, 300);
+}
+
+/**
+ * Removes bullets that restate one already kept.
+ *
+ * The graph merges one role's highlights from every document that mentions it,
+ * which is correct for the knowledge base and wrong for a resume: a reader sees
+ * "Developed internal reporting tools using Python and PostgreSQL" followed by
+ * "Designed and built an internal reporting service in Python" and concludes
+ * the writer padded. Deduplication happens here, deterministically, rather than
+ * being left to the polish prompt — the model is not reliably able to notice,
+ * and a rule that only holds when the model cooperates is not a rule.
+ */
+export function dedupeBullets(lines: string[]): string[] {
+  const kept: string[] = [];
+  // Best-first, so the survivor of any duplicate pair is the stronger line
+  // rather than whichever document happened to be ingested first.
+  for (const line of [...lines].sort((a, b) => bulletValue(b) - bulletValue(a))) {
+    if (kept.some((k) => bulletOverlap(k, line) >= BULLET_DUPLICATE_THRESHOLD)) continue;
+    kept.push(line);
+  }
+  // Restored to the order the documents stated them in: highest-value first is
+  // the right rule for choosing, and the wrong one for reading.
+  return lines.filter((l) => kept.includes(l));
+}
+
 /**
  * Turns an entity's stated content into resume bullets.
  *
@@ -171,9 +255,11 @@ function bulletsFor(entity: Entity): ResumeBullet[] {
     if (!lines.length && a.description) lines.push(a.description);
   }
 
-  return lines
-    .map((t) => t.trim())
-    .filter((t) => t.length > 2)
+  const cleaned = lines.map((t) => t.trim()).filter((t) => t.length > 2);
+
+  // Deduplicated before the cap, not after — otherwise five slots can be spent
+  // on three facts and a genuinely distinct fourth never appears.
+  return dedupeBullets(cleaned)
     .slice(0, LIMITS.bulletsPerEntry)
     .map((text) => ({ text, sourceDocIds: ids }));
 }

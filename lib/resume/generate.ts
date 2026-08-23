@@ -21,6 +21,8 @@
 import { z } from "zod";
 import { generate, hasKey, parseJSON } from "../cohere";
 import { buildResumeData, factSheet, type ResumeData, type ResumeEntry } from "./data";
+import { groupSkills } from "./skillGroups";
+import { scoreResume, tailorResume, type AtsReport } from "./tailor";
 import type { KnowledgeProfile } from "../knowledge/types";
 
 // ─── Polish schema ───────────────────────────────────────────────────────────
@@ -405,7 +407,17 @@ export function renderResumeMarkdown(data: ResumeData, polish: PolishedResume): 
 
   if (data.technicalSkills.length || data.softSkills.length) {
     out.push(`\n## Skills`);
-    if (data.technicalSkills.length) {
+    // Grouped rather than listed. A single undifferentiated line of twenty
+    // names is the clearest signal a resume was generated; the same names split
+    // by category are the fastest way for a reader to place the candidate.
+    // Falls back to one line when there is only one group, since a lone
+    // category label duplicates the section heading.
+    const groups = groupSkills(data.technicalSkills);
+    if (groups.length > 1) {
+      for (const group of groups) {
+        out.push(`**${group.category}:** ${group.skills.map(escapeMd).join(", ")}`);
+      }
+    } else if (data.technicalSkills.length) {
       out.push(`**Technical:** ${data.technicalSkills.map(escapeMd).join(", ")}`);
     }
     if (data.softSkills.length) {
@@ -451,6 +463,21 @@ export interface GeneratedResume {
   report: PolishReport;
   /** True when the knowledge base has nothing to build a resume from. */
   empty: boolean;
+  /**
+   * Scoring and gap analysis. Always present — a resume built without a job
+   * description still gets the generic checks, because "your bullets carry no
+   * numbers" is useful whether or not a specific role is in mind.
+   */
+  ats: AtsReport;
+}
+
+export interface GenerateOptions {
+  /**
+   * A posting to tailor against. Reorders and reprioritises verified content
+   * and reports what the posting asks for that the user cannot evidence. It
+   * never adds anything to the document — see lib/resume/tailor.ts.
+   */
+  jobDescription?: string;
 }
 
 /**
@@ -463,17 +490,31 @@ export interface GeneratedResume {
 export async function generateResume(
   kp: KnowledgeProfile,
   template: string,
+  opts: GenerateOptions = {},
 ): Promise<GeneratedResume> {
-  const data = buildResumeData(kp);
+  const built = buildResumeData(kp);
 
-  if (data.isEmpty) {
+  if (built.isEmpty) {
     return {
       markdown: "",
-      data,
+      data: built,
       report: { used: false, accepted: 0, rejected: [] },
       empty: true,
+      ats: scoreResume(built, opts.jobDescription),
     };
   }
+
+  // Tailoring runs before polishing, so the model rewrites the entries in the
+  // order they will actually be read — and so its bullet budget is spent on
+  // the entries the posting cares about rather than on whichever happened to
+  // be most recent.
+  const jd = opts.jobDescription?.trim();
+  const { data, ats } = jd
+    ? (() => {
+        const tailored = tailorResume(built, jd);
+        return { data: tailored.data, ats: tailored.report };
+      })()
+    : { data: built, ats: scoreResume(built) };
 
   const polish = await polishResume(data, template);
   return {
@@ -481,5 +522,6 @@ export async function generateResume(
     data,
     report: polish.report,
     empty: false,
+    ats,
   };
 }

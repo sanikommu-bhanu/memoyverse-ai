@@ -798,3 +798,52 @@ describe("title specificity", () => {
     expect(conflict?.values.map((v) => v.value).sort()).toEqual(["Analyst", "Senior Engineer"]);
   });
 });
+
+describe("instant preview", () => {
+  it("emits real facts before analysis and persists them on the document", async () => {
+    const events: any[] = [];
+    const { doc } = await ingestDocument(UID, {
+      fileName: "Priya_Narayanan_Resume.pdf",
+      mime: "text/plain",
+      sourceType: "upload",
+      getText: async () => RESUME,
+    }, (e) => { events.push(e); });
+
+    const preview = events.find((e) => e.type === "preview");
+    expect(preview, "a preview event must be emitted").toBeTruthy();
+
+    // The preview must arrive before the model is consulted — that ordering is
+    // the entire feature. Anything emitted after "analyzing" is just a slower
+    // way of showing the result.
+    const previewAt = events.findIndex((e) => e.type === "preview");
+    const analyzingAt = events.findIndex((e) => e.type === "stage" && e.stage === "analyzing");
+    expect(previewAt).toBeGreaterThan(-1);
+    expect(analyzingAt).toBeGreaterThan(previewAt);
+
+    // Real contents, not a placeholder.
+    expect(preview.preview.skills).toContain("Python");
+    // The pipeline trims before measuring, so this is the trimmed length.
+    expect(preview.preview.textLength).toBe(RESUME.trim().length);
+    expect(preview.preview.year).toBe("2025");
+
+    const stored = await getDocument(UID, doc.id);
+    expect(stored?.preview?.skills).toContain("Python");
+  });
+
+  it("does not write preview findings into the knowledge graph", async () => {
+    // The safety property the design rests on: the fast, imprecise reader may
+    // inform the screen but must never become a fact the resume is built from.
+    // Every entity here has to be traceable to the extractor, not the preview.
+    const { doc } = await ingest("Certificate.pdf", CERTIFICATE);
+    const entities = await listEntities(UID);
+    const stored = await getDocument(UID, doc.id);
+
+    expect(stored?.preview).toBeTruthy();
+    for (const entity of entities) {
+      expect(entity.sources.length, `${entity.name} must carry provenance`).toBeGreaterThan(0);
+      for (const source of entity.sources) {
+        expect(source.docId).toBe(doc.id);
+      }
+    }
+  });
+});

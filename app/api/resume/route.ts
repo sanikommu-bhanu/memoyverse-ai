@@ -24,9 +24,17 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
   const template = validateTemplate(body?.template);
 
+  // Capped rather than rejected when long: a pasted posting routinely carries
+  // a page of boilerplate about benefits and equal-opportunity policy after
+  // the requirements, and refusing the request over it would be hostile.
+  const jobDescription =
+    typeof body?.jobDescription === "string" && body.jobDescription.trim()
+      ? body.jobDescription.slice(0, 20_000)
+      : undefined;
+
   try {
     const kp = await buildKnowledgeProfile(uid);
-    const result = await generateResume(kp, template);
+    const result = await generateResume(kp, template, { jobDescription });
 
     if (result.empty) {
       return NextResponse.json(
@@ -62,6 +70,17 @@ export async function POST(req: NextRequest) {
         certifications: result.data.certifications.length,
         achievements: result.data.achievements.length,
       },
+      // Scoring and the gap list. The gaps are the half that matters: they are
+      // what the posting asks for and the user cannot yet evidence, reported
+      // here so they can fix it — and deliberately absent from the document.
+      ats: {
+        score: result.ats.score,
+        generic: result.ats.generic,
+        components: result.ats.components,
+        matched: result.ats.matched.filter((m) => m.met).map((m) => m.name),
+        gaps: result.ats.gaps.map((g) => ({ name: g.name, weight: g.weight })),
+      },
+      tailored: Boolean(jobDescription),
       ai: {
         used: result.report.used,
         rewritten: result.report.accepted,
